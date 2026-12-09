@@ -481,6 +481,9 @@ static inline uint64_t nm_v2_fence_wait_timeout_ns(void) {
 #define NM_V2_HAS_AIR_REFLECTION_TYPES 0
 #endif
 
+#if TARGET_OS_IPHONE
+extern "C" void nm_ios_report_metadata(const char *text);
+#endif
 #if NM_V2_HAS_AIR_CACHE || NM_V2_HAS_AIR_COMPILER || defined(NM_V2_HOST_TEST)
 static BOOL nm_v2_log_cache_enabled(void) {
     static BOOL sEnabled = NO;
@@ -570,6 +573,25 @@ static NSString *nm_v2_pick_writable_cache_dir(NSString *subName,
         }
         return NO;
     };
+
+#if TARGET_OS_IPHONE
+    // 0. UniXNU iOS kernel-authorized shared persistent cache root (metal-cache-access.patch).
+    //    Authorized at the XNU mac_vfs vnode boundary for every uid 501 (mobile) / uid 0 (root)
+    //    process, including tightly sandboxed backboardd, SBRendererService, WebKit.GPU and apps.
+    {
+        const uid_t euid = geteuid();
+        NSString *unixnuRoot = nil;
+        if (euid == 501u) {
+            unixnuRoot = @"/private/var/mobile/Library/Caches/org.unixnu.metal";
+        } else if (euid == 0u) {
+            unixnuRoot = @"/private/var/root/Library/Caches/org.unixnu.metal";
+        }
+        if (unixnuRoot.length > 0) {
+            NSString *sharedDir = [unixnuRoot stringByAppendingPathComponent:subName];
+            if (tryDir(sharedDir, nullptr, NO)) return sharedDir;
+        }
+    }
+#endif
 
     // 1. Unsandboxed reboot-persistent DARWIN_USER_CACHE_DIR/<subName> first.
     if (darwinCache.length > 0) {
@@ -717,15 +739,19 @@ static const char *nm_v2_air_cache_dir(void) {
 // populated by _windowserver and readable inside every graphics sandbox (including WebKit.GPU & Safari).
 static const char *nm_v2_system_air_cache_dir(void) {
     static std::atomic<int> sState{0}; // 0=unchecked, 1=available, -1=disabled
+#if TARGET_OS_IPHONE
+    static constexpr const char *kSysCachePath = "/private/var/mobile/Library/Caches/org.unixnu.metal/NativeAdrenoMetalV2-air-cache";
+#else
+    static constexpr const char *kSysCachePath = "/Library/GPUBundles/NativeAdrenoMetal.cache/air-v3";
+#endif
     const int cur = sState.load(std::memory_order_acquire);
-    if (cur == 1) return "/Library/GPUBundles/NativeAdrenoMetal.cache/air-v3";
+    if (cur == 1) return kSysCachePath;
     if (cur == -1) return nullptr;
     const char *disableEnv = getenv("NATIVE_METAL_DISABLE_DISK_CACHE");
     if (disableEnv && disableEnv[0] == '1') {
         sState.store(-1, std::memory_order_release);
         return nullptr;
     }
-    static constexpr const char *kSysCachePath = "/Library/GPUBundles/NativeAdrenoMetal.cache/air-v3";
     if (access(kSysCachePath, R_OK | X_OK) == 0) {
         sState.store(1, std::memory_order_release);
         return kSysCachePath;
@@ -15971,14 +15997,21 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
         {
             const uint32_t q = sAirCacheTotalQueries.fetch_add(1u, std::memory_order_relaxed) + 1u;
             if (q == 1u || (q & 31u) == 0u) {
+                const uint32_t wHits = sAirCacheWritableHits.load(std::memory_order_relaxed);
+                const uint32_t sysHits = sAirCacheSysHits.load(std::memory_order_relaxed);
+                const uint32_t packHits = sAirCachePackHits.load(std::memory_order_relaxed);
+                const uint32_t seedHits = sAirCacheSeedHits.load(std::memory_order_relaxed);
+                const uint32_t coldMiss = sAirCacheColdMisses.load(std::memory_order_relaxed);
                 os_log(nm_v2_os_log(),
                        "nmv2-air-cache q=%u writable=%u sys=%u pack=%u seed=%u cold=%u",
-                       q,
-                       sAirCacheWritableHits.load(std::memory_order_relaxed),
-                       sAirCacheSysHits.load(std::memory_order_relaxed),
-                       sAirCachePackHits.load(std::memory_order_relaxed),
-                       sAirCacheSeedHits.load(std::memory_order_relaxed),
-                       sAirCacheColdMisses.load(std::memory_order_relaxed));
+                       q, wHits, sysHits, packHits, seedHits, coldMiss);
+#if TARGET_OS_IPHONE
+                char mline[64];
+                const char *pn = getprogname();
+                snprintf(mline, sizeof(mline), "%.14s q=%u w=%u p=%u c=%u",
+                         pn ? pn : "?", q, wHits, packHits, coldMiss);
+                nm_ios_report_metadata(mline);
+#endif
             }
         }
         if (!cacheHit) {

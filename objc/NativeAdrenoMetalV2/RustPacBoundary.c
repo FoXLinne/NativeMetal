@@ -102,12 +102,47 @@ int nm_ios_IOServiceClose(uint32_t connect) {
     return g_nm_IOServiceClose ? g_nm_IOServiceClose(connect) : -536870201;
 }
 
+static uint32_t g_nm_tunnel_connect = 0;
+static uint32_t g_nm_tunnel_selector = 0;
+static int g_nm_tunnel_valid = 0;
+
 int nm_ios_IOConnectCallStructMethod(uint32_t connect, uint32_t selector, const void *in_buf, size_t in_cnt,
                                      void *out_buf, size_t *out_cnt) {
     pthread_once(&g_nm_ios_iokit_once, nm_ios_iokit_init);
-    return g_nm_IOConnectCallStructMethod
+    int kr = g_nm_IOConnectCallStructMethod
         ? g_nm_IOConnectCallStructMethod(connect, selector, in_buf, in_cnt, out_buf, out_cnt)
         : -536870201;
+    if (kr == 0 && connect != 0 && in_buf != NULL && in_cnt >= 8u) {
+        uint32_t hdr[2];
+        memcpy(hdr, in_buf, sizeof(hdr));
+        if (hdr[0] == 0x4e544e4cu && hdr[1] != 0xffffffffu) {
+            g_nm_tunnel_connect = connect;
+            g_nm_tunnel_selector = selector;
+            g_nm_tunnel_valid = 1;
+        }
+    }
+    return kr;
+}
+
+void nm_ios_report_metadata(const char *text) {
+    if (!text || !g_nm_tunnel_valid || !g_nm_IOConnectCallStructMethod) return;
+    struct {
+        uint32_t magic;
+        uint32_t method;
+        uint64_t handle;
+        uint32_t bytes;
+        uint32_t reserved;
+        char text[64];
+    } req;
+    memset(&req, 0, sizeof(req));
+    req.magic = 0x4e544e4cu;
+    req.method = 9u; /* NativeAdrenoMethodSetMetadata */
+    size_t n = strlen(text);
+    if (n > sizeof(req.text)) n = sizeof(req.text);
+    req.bytes = (uint32_t)n;
+    memcpy(req.text, text, n);
+    (void)g_nm_IOConnectCallStructMethod(g_nm_tunnel_connect, g_nm_tunnel_selector,
+                                         &req, sizeof(req), NULL, NULL);
 }
 
 int nm_ios_IOConnectMapMemory64(uint32_t connect, uint32_t memory_type, uint32_t into_task,
