@@ -2,6 +2,7 @@
 // Zero-Vulkan arm64e PAC boundary between NativeMetal Rust core and macOS 27.3 ObjC++ / system libs.
 // Matches PATCH/gpu-debug/NATIVE_METAL_V2_LINK_CONTRACT.md Section 4.
 #include <ptrauth.h>
+#include <TargetConditionals.h>
 #include <dlfcn.h>
 #include <pthread.h>
 #include <stdint.h>
@@ -64,3 +65,64 @@ void *nmb_pac_dlsym(void *handle, const char *name) {
     }
     return dlsym(handle, name);
 }
+
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+// iOS SDK does not ship IOKit.tbd; resolve IOKit symbols dynamically from the dyld shared cache
+// using Clang-compiled arm64e PAC wrappers so Rust invokes them with direct `bl` instructions.
+typedef int (*nm_fn_IOServiceOpen)(uint32_t, uint32_t, uint32_t, uint32_t *);
+typedef int (*nm_fn_IOServiceClose)(uint32_t);
+typedef int (*nm_fn_IOConnectCallStructMethod)(uint32_t, uint32_t, const void *, size_t, void *, size_t *);
+typedef int (*nm_fn_IOConnectMapMemory64)(uint32_t, uint32_t, uint32_t, uint64_t *, uint64_t *, uint32_t);
+typedef int (*nm_fn_IOConnectUnmapMemory64)(uint32_t, uint32_t, uint32_t, uint64_t);
+
+static pthread_once_t g_nm_ios_iokit_once = PTHREAD_ONCE_INIT;
+static nm_fn_IOServiceOpen g_nm_IOServiceOpen = NULL;
+static nm_fn_IOServiceClose g_nm_IOServiceClose = NULL;
+static nm_fn_IOConnectCallStructMethod g_nm_IOConnectCallStructMethod = NULL;
+static nm_fn_IOConnectMapMemory64 g_nm_IOConnectMapMemory64 = NULL;
+static nm_fn_IOConnectUnmapMemory64 g_nm_IOConnectUnmapMemory64 = NULL;
+
+static void nm_ios_iokit_init(void) {
+    void *h = dlopen("/System/Library/Frameworks/IOKit.framework/IOKit", RTLD_LAZY | RTLD_LOCAL);
+    if (!h) h = RTLD_DEFAULT;
+    g_nm_IOServiceOpen = (nm_fn_IOServiceOpen)dlsym(h, "IOServiceOpen");
+    g_nm_IOServiceClose = (nm_fn_IOServiceClose)dlsym(h, "IOServiceClose");
+    g_nm_IOConnectCallStructMethod = (nm_fn_IOConnectCallStructMethod)dlsym(h, "IOConnectCallStructMethod");
+    g_nm_IOConnectMapMemory64 = (nm_fn_IOConnectMapMemory64)dlsym(h, "IOConnectMapMemory64");
+    g_nm_IOConnectUnmapMemory64 = (nm_fn_IOConnectUnmapMemory64)dlsym(h, "IOConnectUnmapMemory64");
+}
+
+int nm_ios_IOServiceOpen(uint32_t service, uint32_t owning_task, uint32_t open_type, uint32_t *connect) {
+    pthread_once(&g_nm_ios_iokit_once, nm_ios_iokit_init);
+    return g_nm_IOServiceOpen ? g_nm_IOServiceOpen(service, owning_task, open_type, connect) : -536870201;
+}
+
+int nm_ios_IOServiceClose(uint32_t connect) {
+    pthread_once(&g_nm_ios_iokit_once, nm_ios_iokit_init);
+    return g_nm_IOServiceClose ? g_nm_IOServiceClose(connect) : -536870201;
+}
+
+int nm_ios_IOConnectCallStructMethod(uint32_t connect, uint32_t selector, const void *in_buf, size_t in_cnt,
+                                     void *out_buf, size_t *out_cnt) {
+    pthread_once(&g_nm_ios_iokit_once, nm_ios_iokit_init);
+    return g_nm_IOConnectCallStructMethod
+        ? g_nm_IOConnectCallStructMethod(connect, selector, in_buf, in_cnt, out_buf, out_cnt)
+        : -536870201;
+}
+
+int nm_ios_IOConnectMapMemory64(uint32_t connect, uint32_t memory_type, uint32_t into_task,
+                                uint64_t *at_address, uint64_t *of_size, uint32_t options) {
+    pthread_once(&g_nm_ios_iokit_once, nm_ios_iokit_init);
+    return g_nm_IOConnectMapMemory64
+        ? g_nm_IOConnectMapMemory64(connect, memory_type, into_task, at_address, of_size, options)
+        : -536870201;
+}
+
+int nm_ios_IOConnectUnmapMemory64(uint32_t connect, uint32_t memory_type, uint32_t from_task,
+                                  uint64_t at_address) {
+    pthread_once(&g_nm_ios_iokit_once, nm_ios_iokit_init);
+    return g_nm_IOConnectUnmapMemory64
+        ? g_nm_IOConnectUnmapMemory64(connect, memory_type, from_task, at_address)
+        : -536870201;
+}
+#endif

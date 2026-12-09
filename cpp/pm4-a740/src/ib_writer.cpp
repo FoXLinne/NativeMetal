@@ -1167,8 +1167,10 @@ NmEmitStatus IbWriter::ensure_a740_3d_static_init() {
     st = emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
     if (st != NM_EMIT_OK) return st;
 
-    // 2. Adreno 740 (0x43050a01) / Adreno 750 (0x43051401) static non-context & magic registers
-    //    via PKT4 IMMEDIATELY after WFI (Mesa freedreno_devices.py FD740 / FD750 raw_magic_regs).
+    // 2. Adreno 725 (0x07030002) / Adreno 740 (0x43050a01) / Adreno 750 (0x43051401) static
+    //    non-context & magic registers via PKT4 IMMEDIATELY after WFI
+    //    (Mesa freedreno_devices.py FD725 a730_raw_magic_regs / FD740 / FD750 raw_magic_regs).
+    const bool a725 = is_a725();
     const bool a750 = is_a750();
     const struct fd_reg_pair static_pkt4[] = {
         RB_CCU_CNTL(
@@ -1176,28 +1178,30 @@ NmEmitStatus IbWriter::ensure_a740_3d_static_init() {
             .concurrent_resolve_mode = CONCURRENT_RESOLVE_MODE_2,
             .concurrent_unresolve_mode = CONCURRENT_UNRESOLVE_MODE_FULL,
         ),
-        UCHE_CACHE_WAYS(A7XX, .dword = a750 ? 0x00000000u : 0x00040004u),
-        A6XX_TPL1_DBG_ECO_CNTL(.linear_mipmap_fallback_in_blocks = true, .dword = 0x11100000u),
-        // Preserve 0x000c0700 (TP_UBWC_FLAG_HINT | bit 19) on Adreno 750 so TPL1
-        // and BLIT_OP_SCALE match RB_CMP_DBG_ECO_CNTL bit 19 when decoding UBWC 4.0 flag buffers.
-        A6XX_TPL1_DBG_ECO_CNTL1(.dword = a750 ? 0x000c0700u : 0x00000724u),
-        A6XX_SP_CHICKEN_BITS(.eolm_enable = true, .dword = a750 ? 0x10000400u : 0x10001400u),
-        SP_CHICKEN_BITS_1(A7XX, .dword = a750 ? 0x00400000u : 0x00400400u),
-        SP_CHICKEN_BITS_2(A7XX, .dword = a750 ? 0x00431800u : 0x00430800u),
+        UCHE_CACHE_WAYS(A7XX, .dword = a750 ? 0x00000000u : (a725 ? 0x00840004u : 0x00040004u)),
+        A6XX_TPL1_DBG_ECO_CNTL(.linear_mipmap_fallback_in_blocks = true,
+                               .dword = a725 ? 0x01000000u : 0x11100000u),
+        // Preserve 0x000c0700 (TP_UBWC_FLAG_HINT | bit 19) on Adreno 750; enable_tp_ubwc_flag_hint
+        // is true on Adreno 725 (0x00040724) and false on Adreno 740 (0x00000724).
+        A6XX_TPL1_DBG_ECO_CNTL1(.dword = a750 ? 0x000c0700u : (a725 ? 0x00040724u : 0x00000724u)),
+        A6XX_SP_CHICKEN_BITS(.eolm_enable = true,
+                             .dword = a750 ? 0x10000400u : (a725 ? 0x00001400u : 0x10001400u)),
+        SP_CHICKEN_BITS_1(A7XX, .dword = a750 ? 0x00400000u : (a725 ? 0x00402400u : 0x00400400u)),
+        SP_CHICKEN_BITS_2(A7XX, .dword = a750 ? 0x00431800u : (a725 ? 0x00000000u : 0x00430800u)),
         SP_CHICKEN_BITS_3(A7XX, .dword = a750 ? 0x00800000u : 0u),
-        SP_HLSQ_DBG_ECO_CNTL(A7XX, .dword = 0u),
+        SP_HLSQ_DBG_ECO_CNTL(A7XX, .dword = a725 ? 0x00008000u : 0u),
         A6XX_SP_DBG_ECO_CNTL(.dword = 0x10000000u),
         PC_MODE_CNTL(A7XX, .dword = a750 ? 0x00003f1fu : 0x00001f1fu),
-        PC_DBG_ECO_CNTL(A7XX, .dword = 0x00100000u),
-        PC_UNKNOWN_9E24(A7XX, .dword = a750 ? 0x01585600u : 0x21585600u),
-        VFD_DBG_ECO_CNTL(A7XX, .dword = 0x00008000u),
+        PC_DBG_ECO_CNTL(A7XX, .dword = a725 ? 0x20080000u : 0x00100000u),
+        PC_UNKNOWN_9E24(A7XX, .dword = a750 ? 0x01585600u : (a725 ? 0x21fc7f00u : 0x21585600u)),
+        VFD_DBG_ECO_CNTL(A7XX, .dword = a725 ? 0x00000000u : 0x00008000u),
         SP_ISDB_CNTL(A7XX, .dword = 0u),
         SP_UNKNOWN_AE6A(A7XX, .dword = 0u),
         SP_HLSQ_TIMEOUT_THRESHOLD_DP(A7XX, .dword = 0x00000080u),
         SP_HLSQ_DBG_ECO_CNTL_1(A7XX, .dword = 0u),
         A6XX_SP_NC_MODE_CNTL_2(.dword = 0u),
         A6XX_SP_PERFCTR_SHADER_MASK(.dword = 0x3fu),
-        GRAS_DBG_ECO_CNTL(A7XX, .dword = 0x00004800u),
+        GRAS_DBG_ECO_CNTL(A7XX, .dword = a725 ? 0x00000800u : 0x00004800u),
         A6XX_RB_DBG_ECO_CNTL(.dword = a750 ? 0x00000001u : 0u),
         A6XX_RB_RBP_CNTL(.dword = 0u),
         RB_CCU_DBG_ECO_CNTL(A7XX, .dword = a750 ? 0x02082000u : 0x02080000u),
@@ -1219,8 +1223,8 @@ NmEmitStatus IbWriter::ensure_a740_3d_static_init() {
 
     const uint32_t uche_0e10_to_0e12[3] = {
         0u,
-        a750 ? 0x00000080u : 0u,
-        a750 ? 0x40000000u : 0u,
+        a750 ? 0x00000080u : (a725 ? 0x00000040u : 0u),
+        a750 ? 0x40000000u : (a725 ? 0x03200000u : 0u),
     };
     st = emit_pkt4(REG_A7XX_UCHE_UNKNOWN_0E10, uche_0e10_to_0e12, 3);
     if (st != NM_EMIT_OK) return st;

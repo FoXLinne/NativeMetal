@@ -120,7 +120,8 @@ bool pack_fb_fetch_descriptors(const NmRenderPassBeginPayload &rp,
                                const NmA740GmemTilePlan *gmem_plan,
                                uint32_t fb_fetch_mask,
                                std::vector<uint32_t> &out_words,
-                               uint32_t &out_num_tex) {
+                               uint32_t &out_num_tex,
+                               uint64_t gmem_base = NM_ADRENO740_GMEM_BASE) {
     out_words.clear();
     out_num_tex = 0u;
     if (fb_fetch_mask == 0u || rp.color_count == 0u) {
@@ -165,7 +166,7 @@ bool pack_fb_fetch_descriptors(const NmRenderPassBeginPayload &rp,
                 g_pm4_last_tag = "fb_gmem_pitch";
                 return false;
             }
-            tp.gpu_va = NM_ADRENO740_GMEM_BASE + static_cast<uint64_t>(gmem_plan->color_gmem_offset[i]);
+            tp.gpu_va = gmem_base + static_cast<uint64_t>(gmem_plan->color_gmem_offset[i]);
             tp.width = rp.render_width;
             tp.height = rp.render_height;
             tp.depth_or_layers = 1u;
@@ -2313,7 +2314,8 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                 // memoryless/transient color attachment run faster in SYSMEM + 3 MiB CCU
                                 // than replaying across 5..30+ GMEM tiles (closes R5 barrier-hoist gap).
                                 const bool a740_high_tile_color_early =
-                                    limits.chip_id == NM_ADRENO740_CHIP_ID &&
+                                    (limits.chip_id == NM_ADRENO740_CHIP_ID ||
+                                     limits.chip_id == NM_ADRENO725_CHIP_ID) &&
                                     !has_scissor_cmd && (plan.total_tiles > 4u) &&
                                     (early_draw_count >= 1u) &&
                                     any_persistent_color && !has_transient_color &&
@@ -3420,7 +3422,8 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                         if (is_fb_fetch_pass && !fb_fetch_pre_vsc_demote) {
                             const uint32_t eff_mask = gmem_fb_fetch_mask ? gmem_fb_fetch_mask : 1u;
                             if (!pack_fb_fetch_descriptors(rp, &plan, eff_mask,
-                                                           gmem_fb_desc_words, gmem_fb_tex_count)) {
+                                                           gmem_fb_desc_words, gmem_fb_tex_count,
+                                                           writer.gmem_base())) {
                                 fb_fetch_gmem_unsupported = true;
                             } else {
                                 add_gmem_fb_fetch_budget(gmem_budget, gmem_fb_desc_words.size());
@@ -3587,7 +3590,8 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                             post_has_transient_ds_backed && !post_has_memoryless_ds &&
                             (pass_draw_count >= 32u);
                         const bool a740_high_tile_color_demote =
-                            limits.chip_id == NM_ADRENO740_CHIP_ID &&
+                            (limits.chip_id == NM_ADRENO740_CHIP_ID ||
+                             limits.chip_id == NM_ADRENO725_CHIP_ID) &&
                             !sPreferGmemTiled1x &&
                             (rp.sample_count ? rp.sample_count : 1u) == 1u &&
                             !is_fb_fetch_pass &&
@@ -3709,7 +3713,8 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                             if (fb_fetch_pre_vsc_demote && gmem_fb_tex_count == 0u) {
                                 const uint32_t eff_mask = gmem_fb_fetch_mask ? gmem_fb_fetch_mask : 1u;
                                 if (!pack_fb_fetch_descriptors(rp, &plan, eff_mask,
-                                                               gmem_fb_desc_words, gmem_fb_tex_count)) {
+                                                               gmem_fb_desc_words, gmem_fb_tex_count,
+                                                               writer.gmem_base())) {
                                     return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
                                 }
                                 add_gmem_fb_fetch_budget(gmem_budget, gmem_fb_desc_words.size());

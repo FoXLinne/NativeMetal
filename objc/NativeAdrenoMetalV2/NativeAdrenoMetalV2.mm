@@ -5,11 +5,106 @@
 
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#include <TargetConditionals.h>
+#if TARGET_OS_IPHONE
+#import <IOSurface/IOSurfaceRef.h>
+#import <IOSurface/IOSurfaceObjC.h>
+#else
 #import <IOSurface/IOSurface.h>
+#endif
 #include <CommonCrypto/CommonDigest.h>
+#if !TARGET_OS_IPHONE
 #include <IOKit/IOKitLib.h>
+#else
 #include <mach/mach.h>
+#include <dlfcn.h>
+typedef mach_port_t io_object_t;
+typedef io_object_t io_service_t;
+typedef io_object_t io_connect_t;
+typedef kern_return_t IOReturn;
+#ifndef kIOReturnSuccess
+#define kIOReturnSuccess KERN_SUCCESS
+#endif
+#ifndef kIOReturnError
+#define kIOReturnError ((kern_return_t)0xe00002bc)
+#endif
+#ifndef kIOReturnNoMemory
+#define kIOReturnNoMemory ((kern_return_t)0xe00002bd)
+#endif
+#ifndef kIOReturnNotReady
+#define kIOReturnNotReady ((kern_return_t)0xe00002d8)
+#endif
+#ifndef kIOReturnNotFound
+#define kIOReturnNotFound ((kern_return_t)0xe00002f0)
+#endif
+#ifndef kIOReturnUnsupported
+#define kIOReturnUnsupported ((kern_return_t)0xe00002c7)
+#endif
+#ifndef kIOMapWriteCombineCache
+#define kIOMapWriteCombineCache kIOSurfaceWriteCombineCache
+#endif
+static inline void *nm_v2_ios_iokit_handle(void) {
+    static void *sHandle = nullptr;
+    static dispatch_once_t sOnce;
+    dispatch_once(&sOnce, ^{
+        sHandle = dlopen("/System/Library/Frameworks/IOKit.framework/IOKit", RTLD_LAZY | RTLD_LOCAL);
+        if (!sHandle) sHandle = RTLD_DEFAULT;
+    });
+    return sHandle;
+}
+static inline kern_return_t IOObjectRetain(io_object_t obj) {
+    using Fn = kern_return_t (*)(io_object_t);
+    static Fn sFn = (Fn)dlsym(nm_v2_ios_iokit_handle(), "IOObjectRetain");
+    return sFn ? sFn(obj) : kIOReturnUnsupported;
+}
+static inline kern_return_t IOObjectRelease(io_object_t obj) {
+    using Fn = kern_return_t (*)(io_object_t);
+    static Fn sFn = (Fn)dlsym(nm_v2_ios_iokit_handle(), "IOObjectRelease");
+    return sFn ? sFn(obj) : kIOReturnUnsupported;
+}
+static inline kern_return_t IOServiceOpen(io_service_t service, task_port_t owningTask,
+                                          uint32_t type, io_connect_t *connect) {
+    using Fn = kern_return_t (*)(io_service_t, task_port_t, uint32_t, io_connect_t *);
+    static Fn sFn = (Fn)dlsym(nm_v2_ios_iokit_handle(), "IOServiceOpen");
+    return sFn ? sFn(service, owningTask, type, connect) : kIOReturnUnsupported;
+}
+static inline kern_return_t IOServiceClose(io_connect_t connect) {
+    using Fn = kern_return_t (*)(io_connect_t);
+    static Fn sFn = (Fn)dlsym(nm_v2_ios_iokit_handle(), "IOServiceClose");
+    return sFn ? sFn(connect) : kIOReturnUnsupported;
+}
+static inline kern_return_t IOConnectCallScalarMethod(io_connect_t connection, uint32_t selector,
+                                                      const uint64_t *input, uint32_t inputCnt,
+                                                      uint64_t *output, uint32_t *outputCnt) {
+    using Fn = kern_return_t (*)(io_connect_t, uint32_t, const uint64_t *, uint32_t, uint64_t *, uint32_t *);
+    static Fn sFn = (Fn)dlsym(nm_v2_ios_iokit_handle(), "IOConnectCallScalarMethod");
+    return sFn ? sFn(connection, selector, input, inputCnt, output, outputCnt) : kIOReturnUnsupported;
+}
+static inline kern_return_t IORegistryEntryGetRegistryEntryID(io_object_t entry, uint64_t *entryID) {
+    using Fn = kern_return_t (*)(io_object_t, uint64_t *);
+    static Fn sFn = (Fn)dlsym(nm_v2_ios_iokit_handle(), "IORegistryEntryGetRegistryEntryID");
+    return sFn ? sFn(entry, entryID) : kIOReturnUnsupported;
+}
+#endif
+#include <mach/mach.h>
+#if !TARGET_OS_IPHONE
 #include <mach/mach_vm.h>
+#else
+#include <mach/vm_map.h>
+static inline kern_return_t mach_vm_region_recurse(vm_map_read_t target_task,
+                                                   mach_vm_address_t *address,
+                                                   mach_vm_size_t *size,
+                                                   natural_t *nesting_depth,
+                                                   vm_region_recurse_info_t info,
+                                                   mach_msg_type_number_t *infoCnt) {
+    vm_address_t vm_addr = (vm_address_t)*address;
+    vm_size_t vm_size = (vm_size_t)*size;
+    kern_return_t kr = vm_region_recurse_64(target_task, &vm_addr, &vm_size, nesting_depth, info, infoCnt);
+    *address = (mach_vm_address_t)vm_addr;
+    *size = (mach_vm_size_t)vm_size;
+    return kr;
+}
+#endif
 #include <mach/thread_policy.h>
 #include <malloc/malloc.h>
 #include <dlfcn.h>
@@ -338,7 +433,7 @@ static BOOL nm_v2_use_realtime_executors(void) {
         if (env[0] == '0') return NO;
     }
     const char *prog = getprogname();
-    return (prog && strcmp(prog, "WindowServer") == 0) ? YES : NO;
+    return (prog && (strcmp(prog, "WindowServer") == 0 || strcmp(prog, "backboardd") == 0)) ? YES : NO;
 }
 
 // Adreno 750 shares a single FIFO CP ring across WindowServer and background Metal compute apps
@@ -516,7 +611,7 @@ static NSString *nm_v2_pick_writable_cache_dir(NSString *subName,
             if (tryDir(tiDir, nullptr, NO)) return tiDir;
         }
     }
-    NSString *varTmp = [NSString stringWithFormat:@"/var/tmp/%@-%u", subName, (unsigned)getuid()];
+    NSString *varTmp = [NSString stringWithFormat:@"/private/var/tmp/%@-%u", subName, (unsigned)getuid()];
     if (tryDir(varTmp, nullptr, NO)) return varTmp;
 
     if (nm_v2_log_cache_enabled()) {
@@ -1340,12 +1435,17 @@ static inline BOOL nm_v2_compute_a740_pvtmem_layout(uint32_t rawBytes,
 }
 @end
 
+#if TARGET_OS_IPHONE
+@interface _MTLDevice : NSObject
+@end
+#else
 // Private IOGPU discovery base class resolved from IOGPU.framework at link time.
 // macOS +[IOGPUMetalDevice registerAcceleratorService:] requires MetalPluginClassName to
 // subclass IOGPUMetalDevice, while the returned device itself is a dynamically subclassed
 // _MTLDevice so -[IOGPUMetalDevice dealloc] never tears down uninitialized _deviceRef (#179.4).
 @interface IOGPUMetalDevice : NSObject
 @end
+#endif
 
 static NSString *const kNMV2ErrorDomain = @"org.blu-sharky.NativeAdrenoMetalV2";
 static char kNMV2DeviceStateKey = 0;
@@ -1358,21 +1458,24 @@ static NSError *nm_make_error(NSInteger code, NSString *msg) {
 }
 
 // Check sibling `NativeAdrenoMetal.publish` marker beside the bundle (Link Contract §1.2).
+// Handles both macOS nested (.../NativeAdrenoMetal.bundle/Contents/MacOS/NativeAdrenoMetal)
+// and iOS flat (.../NativeAdrenoMetal.bundle/NativeAdrenoMetal) bundle layouts.
 static BOOL nm_check_publish_marker(void) {
     Dl_info info{};
     if (!dladdr((const void *)&nm_check_publish_marker, &info) || !info.dli_fname) {
         return YES;
     }
     NSString *exePath = [NSString stringWithUTF8String:info.dli_fname];
-    // .../GPUBundles/NativeAdrenoMetal.bundle/Contents/MacOS/NativeAdrenoMetal
-    NSString *bundleDir = [[[exePath stringByDeletingLastPathComponent]
-        stringByDeletingLastPathComponent] stringByDeletingLastPathComponent];
+    NSString *bundleDir = [exePath stringByDeletingLastPathComponent];
+    while (bundleDir.length > 1 && ![bundleDir.lastPathComponent hasSuffix:@".bundle"]) {
+        bundleDir = [bundleDir stringByDeletingLastPathComponent];
+    }
     NSString *gpuBundlesDir = [bundleDir stringByDeletingLastPathComponent];
     NSString *marker = [gpuBundlesDir stringByAppendingPathComponent:@"NativeAdrenoMetal.publish"];
     if (access(marker.fileSystemRepresentation, F_OK) == 0) {
         return YES;
     }
-    // Also honor explicit env override for standalone CLI harness testing on macOS.
+    // Also honor explicit env override for standalone CLI harness testing.
     const char *env = getenv("NATIVE_ADRENO_METAL_FORCE_PUBLISH");
     return (env && env[0] == '1') ? YES : NO;
 }
@@ -1908,7 +2011,7 @@ static inline BOOL nm_v2_is_window_server_proc(void) {
     static dispatch_once_t sOnce;
     dispatch_once(&sOnce, ^{
         const char *prog = getprogname();
-        sIsWs = (prog != nullptr && strcmp(prog, "WindowServer") == 0);
+        sIsWs = (prog != nullptr && (strcmp(prog, "WindowServer") == 0 || strcmp(prog, "backboardd") == 0));
     });
     return sIsWs;
 }
@@ -2574,6 +2677,17 @@ static inline BOOL nm_v2_iosurface_has_external_owner(IOSurfaceRef s) {
 #endif
     _backendBox = [[NMV2BackendBox alloc] initWithAcceleratorPort:port];
     if (!_backendBox) return nil;
+#if TARGET_OS_IPHONE
+    if (nm_v2_is_window_server_proc()) {
+        setenv("CA_DISABLE_FRAMEBUFFER_COMPRESSION", "1", 0);
+        setenv("CA_DISPLAY_EDR_HEADROOM", "1", 0);
+        setenv("CA_FP16_MIN_HEADROOM", "1e30", 0);
+        setenv("CA_ALLOW_EDR_MIRRORING", "0", 0);
+        CFPreferencesSetAppValue(CFSTR("CAEnableDeepFramebuffer"), kCFBooleanFalse, kCFPreferencesCurrentApplication);
+        CFPreferencesSetAppValue(CFSTR("CAEnableFramebufferCompression"), kCFBooleanFalse, kCFPreferencesCurrentApplication);
+        CFPreferencesSetAppValue(CFSTR("CAEnableIOSurfaceCompression"), kCFBooleanFalse, kCFPreferencesCurrentApplication);
+    }
+#endif
     _acceleratorPort = _backendBox->_acceleratorPort;
     _dev = _backendBox->_dev;
     nm_v2_device_get_info(_dev, &_devInfo);
@@ -8753,7 +8867,11 @@ struct NMV2FlatStitchNode {
 - (NSData *)pluginReturnData { return _pluginReturnData; }
 @end
 
+#if TARGET_OS_IPHONE && (!defined(__IPHONE_OS_VERSION_MIN_REQUIRED) || __IPHONE_OS_VERSION_MIN_REQUIRED < 260000)
+@interface NMV2FunctionReflection : NSObject {
+#else
 @interface NMV2FunctionReflection : MTLFunctionReflection {
+#endif
 @public
     NSArray<NMV2Argument *> *_bindings;
 }
@@ -10264,8 +10382,12 @@ static inline NMV2RenderPipelineState *nm_v2_as_render_pso(__unsafe_unretained i
                                                               error:(NSError **)error;
 @end
 
-// Principal discovery shell (`MetalPluginClassName` in Info.plist).
+// Principal discovery shell (`MetalPluginClassName` / `NSPrincipalClass` in Info.plist).
+#if TARGET_OS_IPHONE
+@interface NativeAdrenoMetalDevice : _MTLDevice
+#else
 @interface NativeAdrenoMetalDevice : IOGPUMetalDevice
+#endif
 - (instancetype)initWithAcceleratorPort:(io_service_t)port;
 @end
 
@@ -23098,17 +23220,18 @@ static NSMutableArray<NMV2IoSurfaceShadowRoot *> *nm_v2_collect_cpu_blit_shadow_
 }
 - (void)synchronizeTexture:(id<MTLTexture>)texture slice:(NSUInteger)slice level:(NSUInteger)level {
     (void)slice; (void)level;
-    [self synchronizeResource:texture];
+    ((void (*)(id, SEL, id))objc_msgSend)(self, @selector(synchronizeResource:), texture);
 }
 - (void)optimizeContentsForGPUAccess:(id<MTLTexture>)texture { (void)texture; }
 - (void)optimizeContentsForGPUAccess:(id<MTLTexture>)texture slice:(NSUInteger)slice level:(NSUInteger)level {
     (void)texture; (void)slice; (void)level;
 }
 - (void)optimizeContentsForCPUAccess:(id<MTLTexture>)texture {
-    [self synchronizeResource:texture];
+    ((void (*)(id, SEL, id))objc_msgSend)(self, @selector(synchronizeResource:), texture);
 }
 - (void)optimizeContentsForCPUAccess:(id<MTLTexture>)texture slice:(NSUInteger)slice level:(NSUInteger)level {
-    [self synchronizeTexture:texture slice:slice level:level];
+    ((void (*)(id, SEL, id, NSUInteger, NSUInteger))objc_msgSend)(
+        self, @selector(synchronizeTexture:slice:level:), texture, slice, level);
 }
 - (void)optimizeContentsForTexture:(id<MTLTexture>)texture readAccessPattern:(NSInteger)pattern readAccessor:(NSInteger)accessor {
     (void)texture; (void)pattern; (void)accessor;
@@ -27023,8 +27146,9 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
         // nm03 OPT-NM1: A fragment-only MTLBarrierScopeRenderTargets barrier (or textureBarrier)
         // synchronizes framebuffer-fetch reads inside GMEM without flushing to DDR (flush_cache=2
         // -> fb_fetch_only=true). Any general/vertex/buffer/texture barrier stays full SYSMEM flush.
+        static constexpr NSUInteger kNMV2BarrierScopeRenderTargets = (1UL << 2);
         const BOOL fbFetchOnly =
-            (scope == MTLBarrierScopeRenderTargets) &&
+            ((NSUInteger)scope == kNMV2BarrierScopeRenderTargets) &&
             (after == MTLRenderStageFragment) &&
             (before == MTLRenderStageFragment);
         if (![self _flushPendingIndexedDraws]) return;
@@ -27044,7 +27168,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
     [self memoryBarrierWithScope:MTLBarrierScopeBuffers afterStages:after beforeStages:before];
 }
 - (void)textureBarrier {
-    [self memoryBarrierWithScope:MTLBarrierScopeRenderTargets
+    [self memoryBarrierWithScope:(MTLBarrierScope)(1UL << 2)
                      afterStages:MTLRenderStageFragment
                     beforeStages:MTLRenderStageFragment];
 }
@@ -29867,7 +29991,9 @@ controlPointIndexBufferOffset:(NSUInteger)controlPointIndexBufferOffset
     [self memoryBarrierWithScope:MTLBarrierScopeBuffers afterStages:after beforeStages:before];
 }
 - (void)textureBarrier {
-    [self _push:^(NMV2RenderCommandEncoder *e) { [e textureBarrier]; }];
+    [self _push:^(NMV2RenderCommandEncoder *e) {
+        ((void (*)(id, SEL))objc_msgSend)(e, @selector(textureBarrier));
+    }];
 }
 - (void)endEncoding {
     _ended = YES;
@@ -30032,6 +30158,9 @@ static inline Class nm_v2_device_superclass(void) {
 
 - (NSString *)name {
     NMV2DeviceState *st = nm_v2_state(self);
+    if (st && st->_devInfo.chip_id == NM_ADRENO725_CHIP_ID) {
+        return @"Qualcomm Adreno 725 (NativeMetal V2)";
+    }
     return (st && st->_devInfo.chip_id == NM_ADRENO750_CHIP_ID)
         ? @"Qualcomm Adreno 750 (NativeMetal V2)"
         : @"Qualcomm Adreno 740 (NativeMetal V2)";
@@ -30080,6 +30209,9 @@ static inline Class nm_v2_device_superclass(void) {
 - (uint64_t)featureProfile { return 10002; }
 - (NSString *)productName {
     NMV2DeviceState *st = nm_v2_state(self);
+    if (st && st->_devInfo.chip_id == NM_ADRENO725_CHIP_ID) {
+        return @"Qualcomm Adreno 725";
+    }
     return (st && st->_devInfo.chip_id == NM_ADRENO750_CHIP_ID)
         ? @"Qualcomm Adreno 750"
         : @"Qualcomm Adreno 740";
@@ -30107,10 +30239,17 @@ static inline Class nm_v2_device_superclass(void) {
 - (void)setQosLevel:(NSUInteger)level { (void)level; }
 - (NSString *)familyName {
     NMV2DeviceState *st = nm_v2_state(self);
+    if (st && st->_devInfo.chip_id == NM_ADRENO725_CHIP_ID) return @"Adreno725";
     return (st && st->_devInfo.chip_id == NM_ADRENO750_CHIP_ID) ? @"Adreno750" : @"Adreno740";
 }
 - (BOOL)supportsFeatureSet:(NSUInteger)featureSet {
+#if TARGET_OS_IPHONE
+    static const uint8_t families[] = {1,2,1,2,3,1,2,3,1,2,3,4,1,2,3,4,5};
+    if (featureSet >= sizeof(families)) return NO;
+    return [self supportsFamily:(MTLGPUFamily)(MTLGPUFamilyApple1 + families[featureSet] - 1)];
+#else
     return (featureSet >= 10000 && featureSet <= 10005);
+#endif
 }
 - (BOOL)deviceSupportsFeatureSet:(NSUInteger)featureSet {
     return [self supportsFeatureSet:featureSet];
@@ -30278,7 +30417,17 @@ static inline Class nm_v2_device_superclass(void) {
 - (BOOL)supportsTextureSwizzle { return YES; }
 - (BOOL)supportsSRGBwrites { return YES; }
 - (BOOL)supportsBGR10A2 { return YES; }
-- (BOOL)supportsExtendedXR10Formats { return YES; }
+- (BOOL)supportsExtendedXR10Formats {
+#if TARGET_OS_IPHONE
+    const char *prog = getprogname();
+    if (!prog || !strstr(prog, "Poster") || strcmp(prog, "PosterBoard") == 0) {
+        return NO;
+    }
+    return YES;
+#else
+    return YES;
+#endif
+}
 - (BOOL)supportsExtendedYUVFormats { return YES; }
 - (BOOL)supportsNonUniformThreadgroupSize { return YES; }
 - (BOOL)supportsBaseVertexInstanceDrawing { return YES; }
@@ -30387,7 +30536,7 @@ static inline Class nm_v2_device_superclass(void) {
     dispatch_once(&sCapOnce, ^{
         const uint64_t phys = NSProcessInfo.processInfo.physicalMemory;
         const char *prog = getprogname();
-        const BOOL isWs = (prog && strcmp(prog, "WindowServer") == 0);
+        const BOOL isWs = (prog && (strcmp(prog, "WindowServer") == 0 || strcmp(prog, "backboardd") == 0));
         uint64_t defCap = 0ULL;
         if (isWs) {
             defCap = phys / 32ULL; // ~240-440 MiB (keeps CA/WindowServer working set lean)
@@ -30504,6 +30653,19 @@ static inline Class nm_v2_device_superclass(void) {
 - (NSUInteger)maxThreadgroupMemoryLength { return 32768; }
 - (BOOL)supportsFamily:(MTLGPUFamily)gpuFamily {
     switch (gpuFamily) {
+#if TARGET_OS_IPHONE
+        case MTLGPUFamilyApple1:
+        case MTLGPUFamilyApple2:
+            return YES;
+        case MTLGPUFamilyApple3: {
+            Dl_info caller{};
+            if (dladdr(__builtin_return_address(0), &caller) && caller.dli_fname &&
+                strstr(caller.dli_fname, "/RenderBox.framework/") != nullptr) {
+                return NO;
+            }
+            return YES;
+        }
+#endif
         case MTLGPUFamilyCommon1:
         case MTLGPUFamilyCommon2:
         case MTLGPUFamilyCommon3:
@@ -30743,7 +30905,11 @@ static inline Class nm_v2_device_superclass(void) {
         return nil;
     }
     const BOOL wantRo = ((options & (1UL << 24)) != 0);
+#if TARGET_OS_IPHONE
+    const BOOL isManaged = NO;
+#else
     const BOOL isManaged = ((options & MTLResourceStorageModeMask) == MTLResourceStorageModeManaged);
+#endif
     int32_t rootRc = NM_V2_OK;
     NMV2NoCopyImportRoot *root = [st _acquireNoCopyRootForDevice:(id<MTLDevice>)self
                                                         pageBase:pageBase
@@ -36385,6 +36551,18 @@ static void nm_v2_fill_base_limits(id device) {
         }
     }
     free(methods);
+#if TARGET_OS_IPHONE
+    // 22H384 _MTLDevice.limits stores 32-bit maxTextureWidth2D/Height2D at +0x84/+0x88.
+    if (size >= 0x8cu) {
+        uint32_t curW = 0, curH = 0;
+        memcpy(&curW, limits + 0x84u, 4u);
+        memcpy(&curH, limits + 0x88u, 4u);
+        if (curW == 0u || curH == 0u) {
+            const uint32_t vals[2] = {16384u, 16384u};
+            memcpy(limits + 0x84u, vals, sizeof(vals));
+        }
+    }
+#endif
     nm_v2_diag_logf("base limits: filled %u fields in %zu bytes", filled, size);
 }
 

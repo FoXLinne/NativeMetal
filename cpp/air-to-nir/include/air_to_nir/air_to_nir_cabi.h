@@ -12,6 +12,7 @@
 extern "C" {
 #endif
 
+#define NM_AIR_CHIP_ADRENO_725      UINT32_C(0x07030002)
 #define NM_AIR_CHIP_ADRENO_740      UINT32_C(0x43050a01)
 #define NM_AIR_CHIP_ADRENO_750      UINT32_C(0x43051401)
 #define NM_AIR_CABI_VERSION         UINT32_C(5) /* v5: NmAirFuncConstValue 32-byte data[32] for 64-bit/bfloat FCs */

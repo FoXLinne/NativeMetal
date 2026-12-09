@@ -1191,8 +1191,7 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
     st = writer.emit_reg32(ccu_cntl);
     if (st != NM_EMIT_OK) return st;
 
-    // Canonical A740 Sysmem CCU layout (0x180000 FULL, matching Mesa tu_cmd_buffer.cc:660-678,
-    // gmem_a740.cpp:1840, and 360/360 golden Sysmem captures — NEVER GMEM carveout 0x2f4000!).
+    // Canonical A725 (0x100000 FULL, 4 CCUs) / A740+ (0x180000 FULL, 6 CCUs) Sysmem CCU layout.
     const auto ccu_cache = RB_CCU_CACHE_CNTL(
         A7XX,
         .depth_offset_hi = 0,
@@ -1200,7 +1199,7 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
         .depth_cache_size = CCU_CACHE_SIZE_FULL,
         .depth_offset = 0,
         .color_cache_size = CCU_CACHE_SIZE_FULL,
-        .color_offset = 0x180000u,
+        .color_offset = writer.sysmem_color_ccu_offset(),
     );
     // All targets in SYSMEM (golden sub1:3077 RB_BUFFER_CNTL = 0x3ff).
     const auto buf_cntl = RB_BUFFER_CNTL(
@@ -2318,9 +2317,12 @@ NmEmitStatus emit_render_pipeline_state_impl(IbWriter &writer, const NmRenderPip
         .vp_clip_code_ignore = true,
     );
 
-    // A740 (a7xx_gen2) has `has_implicit_fragface_fragcoord_ij_linear = True` (freedreno_devices.py:820,
-    // tu_shader.cc:2426-2485): only IJ_PERSP_CENTER_RHW forces ij_linear_{pixel,sample}, NOT frag_face/fragcoord!
-    const bool need_size = valid_regid(ij_regid[3]) && !sample_shading;
+    // A740/A750 have `has_implicit_fragface_fragcoord_ij_linear = True`; A725 (a7xx_gen1) has it False
+    // (freedreno_devices.py, tu_shader.cc:2426-2434): on A725, frag_face or fragcoord_compmask also
+    // force ij_linear_pixel (`need_size`).
+    const bool need_size =
+        (writer.is_a725() && (frag_face || fragcoord_compmask != 0u)) ||
+        (valid_regid(ij_regid[3]) && !sample_shading);
     const bool need_size_persamp = valid_regid(ij_regid[3]) && sample_shading;
     const bool interp_ij_persp_pixel = link_ext ? valid_regid(ij_regid[0]) : (uses_ij_persp || has_varyings);
     const auto gras_interp = GRAS_CL_INTERP_CNTL(
@@ -4159,6 +4161,21 @@ NmEmitStatus emit_oq_begin(IbWriter &writer, uint64_t slot_va, bool need_wfi) {
     }
     NmEmitStatus st = writer.emit_reg32(A6XX_RB_SAMPLE_COUNTER_CNTL(.copy = true));
     if (st != NM_EMIT_OK) return st;
+    if (writer.is_a725()) {
+        // Adreno 725 (a7xx_gen1) has `has_event_write_sample_count = False` (Mesa tu_query_pool.cc:1081).
+        const auto sc_base = pack_A6XX_RB_SAMPLE_COUNTER_BASE({.qword = slot_va});
+        const uint32_t base_words[2] = {
+            static_cast<uint32_t>(sc_base.value & 0xFFFFFFFFu),
+            static_cast<uint32_t>(sc_base.value >> 32u),
+        };
+        st = writer.emit_pkt4(sc_base.reg, base_words, 2);
+        if (st != NM_EMIT_OK) return st;
+        const uint32_t ev_zpass = static_cast<uint32_t>(ZPASS_DONE);
+        st = writer.emit_pkt7(CP_EVENT_WRITE, &ev_zpass, 1);
+        if (st != NM_EMIT_OK) return st;
+        const uint32_t ev_clean = static_cast<uint32_t>(CCU_CLEAN_DEPTH);
+        return writer.emit_pkt7(CP_EVENT_WRITE, &ev_clean, 1);
+    }
     const auto ev0 = CP_EVENT_WRITE7_0(
         .event = ZPASS_DONE,
         .write_sample_count = true,
@@ -4174,6 +4191,61 @@ NmEmitStatus emit_oq_begin(IbWriter &writer, uint64_t slot_va, bool need_wfi) {
 NmEmitStatus emit_oq_end(IbWriter &writer, uint64_t slot_va) {
     if (slot_va == 0ULL || (slot_va & 31ULL) != 0ULL) {
         return NM_EMIT_ERR_INVALID_ALIGNMENT;
+    }
+    if (writer.is_a725()) {
+        // Adreno 725 (a7xx_gen1) has `has_event_write_sample_count = False` (Mesa tu_query_pool.cc:1502-1540).
+        const uint64_t accum_va = slot_va + 8ULL;
+        const uint64_t end_va = slot_va + 16ULL;
+        const uint32_t mw_sentinel[4] = {
+            static_cast<uint32_t>(end_va & 0xFFFFFFFFu),
+            static_cast<uint32_t>((end_va >> 32u) & 0xFFFFFFFFu),
+            0xFFFFFFFFu,
+            0xFFFFFFFFu,
+        };
+        NmEmitStatus st = writer.emit_pkt7(CP_MEM_WRITE, mw_sentinel, 4);
+        if (st != NM_EMIT_OK) return st;
+        st = writer.emit_pkt7(CP_WAIT_MEM_WRITES, nullptr, 0);
+        if (st != NM_EMIT_OK) return st;
+        st = writer.emit_reg32(A6XX_RB_SAMPLE_COUNTER_CNTL(.copy = true));
+        if (st != NM_EMIT_OK) return st;
+        const auto sc_base = pack_A6XX_RB_SAMPLE_COUNTER_BASE({.qword = end_va});
+        const uint32_t base_words[2] = {
+            static_cast<uint32_t>(sc_base.value & 0xFFFFFFFFu),
+            static_cast<uint32_t>(sc_base.value >> 32u),
+        };
+        st = writer.emit_pkt4(sc_base.reg, base_words, 2);
+        if (st != NM_EMIT_OK) return st;
+        const uint32_t ev_zpass = static_cast<uint32_t>(ZPASS_DONE);
+        st = writer.emit_pkt7(CP_EVENT_WRITE, &ev_zpass, 1);
+        if (st != NM_EMIT_OK) return st;
+        const uint32_t ev_clean = static_cast<uint32_t>(CCU_CLEAN_DEPTH);
+        st = writer.emit_pkt7(CP_EVENT_WRITE, &ev_clean, 1);
+        if (st != NM_EMIT_OK) return st;
+        const uint32_t wait_pkt[6] = {
+            CP_WAIT_REG_MEM_0_FUNCTION(WRITE_NE) | CP_WAIT_REG_MEM_0_POLL(POLL_MEMORY),
+            static_cast<uint32_t>(end_va & 0xFFFFFFFFu),
+            static_cast<uint32_t>((end_va >> 32u) & 0xFFFFFFFFu),
+            0xFFFFFFFFu,
+            0xFFFFFFFFu,
+            16u,
+        };
+        st = writer.emit_pkt7(CP_WAIT_REG_MEM, wait_pkt, 6);
+        if (st != NM_EMIT_OK) return st;
+        // accum = accum + end - begin (64-bit)
+        const uint32_t m2m_pkt[9] = {
+            CP_MEM_TO_MEM_0_DOUBLE | CP_MEM_TO_MEM_0_NEG_C,
+            static_cast<uint32_t>(accum_va & 0xFFFFFFFFu),
+            static_cast<uint32_t>((accum_va >> 32u) & 0xFFFFFFFFu),
+            static_cast<uint32_t>(accum_va & 0xFFFFFFFFu),
+            static_cast<uint32_t>((accum_va >> 32u) & 0xFFFFFFFFu),
+            static_cast<uint32_t>(end_va & 0xFFFFFFFFu),
+            static_cast<uint32_t>((end_va >> 32u) & 0xFFFFFFFFu),
+            static_cast<uint32_t>(slot_va & 0xFFFFFFFFu),
+            static_cast<uint32_t>((slot_va >> 32u) & 0xFFFFFFFFu),
+        };
+        st = writer.emit_pkt7(CP_MEM_TO_MEM, m2m_pkt, 9);
+        if (st != NM_EMIT_OK) return st;
+        return writer.emit_pkt7(CP_WAIT_MEM_WRITES, nullptr, 0);
     }
     const auto ev0 = CP_EVENT_WRITE7_0(
         .event = ZPASS_DONE,

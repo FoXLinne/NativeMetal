@@ -312,7 +312,8 @@ NmCompilerStatus nm_compiler_create(uint32_t chip_id, NmCompilerContext **out_ct
         return NM_COMPILER_ERR_INVALID_ARGUMENT;
     }
     *out_ctx = nullptr;
-    if (chip_id != NM_ADRENO740_CHIP_ID) {
+    if (chip_id != NM_ADRENO725_CHIP_ID && chip_id != NM_ADRENO740_CHIP_ID &&
+        chip_id != NM_ADRENO750_CHIP_ID) {
         return NM_COMPILER_ERR_UNSUPPORTED_CHIP;
     }
     auto *ctx = static_cast<NmCompilerContext *>(std::calloc(1, sizeof(NmCompilerContext)));

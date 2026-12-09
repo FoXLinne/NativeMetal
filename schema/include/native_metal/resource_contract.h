@@ -10,9 +10,12 @@
 extern "C" {
 #endif
 
-/* Locked Adreno 740 / 750 hardware constants */
+/* Locked Adreno 725 / 740 / 750 hardware constants */
+#define NM_ADRENO725_CHIP_ID              UINT32_C(0x07030002)
 #define NM_ADRENO740_CHIP_ID              UINT32_C(0x43050a01)
 #define NM_ADRENO750_CHIP_ID              UINT32_C(0x43051401)
+#define NM_ADRENO725_GMEM_BASE            UINT64_C(0x0000000000000000)
+#define NM_ADRENO725_GMEM_BYTES           UINT32_C(2097152)
 #define NM_ADRENO740_GMEM_BASE            UINT64_C(0x0000000001000000)
 #define NM_ADRENO740_GMEM_BYTES           UINT32_C(3145728)
 #define NM_ADRENO740_VA_START             UINT64_C(0x0000000100000000)

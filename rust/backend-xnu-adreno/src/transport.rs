@@ -81,9 +81,9 @@ pub trait XnuAdrenoTransport: Send {
 }
 
 // ============================================================================
-// Real macOS / XNU IOKit Transport (`AGXAccelerator` open type 0x4147)
+// Real macOS / iOS / XNU IOKit Transport (`AGXAccelerator` open type 0x4147)
 // ============================================================================
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 pub mod iokit {
     use core::ptr::{read_volatile, write_volatile};
     use core::sync::atomic::{fence, Ordering};
@@ -106,6 +106,7 @@ pub mod iokit {
     const KERN_SUCCESS: KernReturn = 0;
     const K_IO_MAP_ANYWHERE: u32 = 1;
 
+    #[cfg(target_os = "macos")]
     #[link(name = "IOKit", kind = "framework")]
     unsafe extern "C" {
         fn mach_task_self() -> MachPort;
@@ -132,6 +133,45 @@ pub mod iokit {
             of_size: *mut MachVmSize,
             options: u32,
         ) -> KernReturn;
+        fn IOConnectUnmapMemory64(
+            connect: IoConnect,
+            memory_type: u32,
+            from_task: MachPort,
+            at_address: MachVmAddress,
+        ) -> KernReturn;
+    }
+
+    #[cfg(target_os = "ios")]
+    unsafe extern "C" {
+        fn mach_task_self() -> MachPort;
+        #[link_name = "nm_ios_IOServiceOpen"]
+        fn IOServiceOpen(
+            service: IoService,
+            owning_task: MachPort,
+            open_type: u32,
+            connect: *mut IoConnect,
+        ) -> KernReturn;
+        #[link_name = "nm_ios_IOServiceClose"]
+        fn IOServiceClose(connect: IoConnect) -> KernReturn;
+        #[link_name = "nm_ios_IOConnectCallStructMethod"]
+        fn IOConnectCallStructMethod(
+            connection: IoConnect,
+            selector: u32,
+            input_struct: *const u8,
+            input_struct_cnt: usize,
+            output_struct: *mut u8,
+            output_struct_cnt: *mut usize,
+        ) -> KernReturn;
+        #[link_name = "nm_ios_IOConnectMapMemory64"]
+        fn IOConnectMapMemory64(
+            connect: IoConnect,
+            memory_type: u32,
+            into_task: MachPort,
+            at_address: *mut MachVmAddress,
+            of_size: *mut MachVmSize,
+            options: u32,
+        ) -> KernReturn;
+        #[link_name = "nm_ios_IOConnectUnmapMemory64"]
         fn IOConnectUnmapMemory64(
             connect: IoConnect,
             memory_type: u32,

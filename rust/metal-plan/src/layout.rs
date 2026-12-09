@@ -3,27 +3,62 @@
 
 use native_metal_schema::{
     is_supported_adreno_chip, visibility_flags, ImageLayout, NmResourceDescriptor, PixelFormat,
-    ADRENO740_CHIP_ID, ADRENO740_LINEAR_ALIGN_BGRA8, ADRENO740_LINEAR_ALIGN_RGBA16F,
-    ADRENO750_CHIP_ID, GOP_SCANOUT_HEIGHT, GOP_SCANOUT_STRIDE_BYTES, GOP_SCANOUT_WIDTH,
+    ADRENO725_CHIP_ID, ADRENO740_CHIP_ID, ADRENO740_LINEAR_ALIGN_BGRA8,
+    ADRENO740_LINEAR_ALIGN_RGBA16F, ADRENO750_CHIP_ID, GOP_SCANOUT_HEIGHT,
+    GOP_SCANOUT_STRIDE_BYTES, GOP_SCANOUT_WIDTH,
 };
 
-/// Adreno 740 (`0x43050a01`, FD740) / Adreno 750 (`0x43051401`, FD750) GMEM hardware constants
-/// locked to Mesa `85fda3b36405` (`freedreno_devices.py`, `tu_pass.cc:748-835`, `fd6_gmem_cache.h`).
+/// Adreno 725 (`0x07030002`, FD725) / Adreno 740 (`0x43050a01`, FD740) / Adreno 750 (`0x43051401`, FD750)
+/// GMEM hardware constants locked to Mesa `85fda3b36405` (`freedreno_devices.py`, `tu_pass.cc:748-835`, `fd6_gmem_cache.h`).
+pub const ADRENO725_GMEM_USABLE_BYTES: u32 = 0x001F_8000; // 2 MiB - 4*8 KiB color CCU @ 0x1F8000
 pub const ADRENO740_GMEM_USABLE_BYTES: u32 = 0x002F_4000; // 3 MiB - 48 KiB color CCU @ 0x2F4000
 pub const ADRENO750_GMEM_USABLE_BYTES: u32 = 0x002A_C000; // 3 MiB - 6*48 KiB VPC attr buf - 48 KiB color CCU
 
 #[inline]
 pub const fn gmem_usable_bytes_for_chip(chip_id: u32) -> u32 {
-    if chip_id == ADRENO750_CHIP_ID {
+    if chip_id == ADRENO725_CHIP_ID {
+        ADRENO725_GMEM_USABLE_BYTES
+    } else if chip_id == ADRENO750_CHIP_ID {
         ADRENO750_GMEM_USABLE_BYTES
     } else {
         ADRENO740_GMEM_USABLE_BYTES
     }
 }
+pub const ADRENO725_TILE_ALIGN_W: u32 = 64;
+pub const ADRENO725_TILE_ALIGN_H: u32 = 32;
+pub const ADRENO725_TILE_MAX_W: u32 = 1024;
+pub const ADRENO725_TILE_MAX_H: u32 = 1024;
 pub const ADRENO740_TILE_ALIGN_W: u32 = 96;
 pub const ADRENO740_TILE_ALIGN_H: u32 = 32;
 pub const ADRENO740_TILE_MAX_W: u32 = 2016;
 pub const ADRENO740_TILE_MAX_H: u32 = 2032;
+
+#[inline]
+pub const fn tile_align_w_for_chip(chip_id: u32) -> u32 {
+    if chip_id == ADRENO725_CHIP_ID {
+        ADRENO725_TILE_ALIGN_W
+    } else {
+        ADRENO740_TILE_ALIGN_W
+    }
+}
+
+#[inline]
+pub const fn tile_max_w_for_chip(chip_id: u32) -> u32 {
+    if chip_id == ADRENO725_CHIP_ID {
+        ADRENO725_TILE_MAX_W
+    } else {
+        ADRENO740_TILE_MAX_W
+    }
+}
+
+#[inline]
+pub const fn tile_max_h_for_chip(chip_id: u32) -> u32 {
+    if chip_id == ADRENO725_CHIP_ID {
+        ADRENO725_TILE_MAX_H
+    } else {
+        ADRENO740_TILE_MAX_H
+    }
+}
 pub const ADRENO740_GMEM_ALIGN_W: u32 = 16;
 pub const ADRENO740_GMEM_ALIGN_H: u32 = 4;
 pub const ADRENO740_GMEM_MAX_TILES: u32 = 256;
@@ -1026,8 +1061,8 @@ pub fn decide_render_mode_for_pass_mrt_checked_for_chip(
         }
     }
 
-    // Exact Mesa 85fda3b36405 tu_pass.cc:748-835 A740 GMEM block layout math.
-    let mut tile_align_w = ADRENO740_TILE_ALIGN_W;
+    // Exact Mesa 85fda3b36405 tu_pass.cc:748-835 A725/A740/A750 GMEM block layout math.
+    let mut tile_align_w = tile_align_w_for_chip(chip_id);
     let mut block_align_shift = 3u32;
     if min_cpp == 1 && (tile_align_w % 64) != 0 {
         tile_align_w *= 2;
@@ -1053,9 +1088,11 @@ pub fn decide_render_mode_for_pass_mrt_checked_for_chip(
         max_pixels = max_pixels.min((nblocks * gmem_align) / cpp);
     }
 
-    let max_w = (ADRENO740_TILE_MAX_W.min(align_up_u32(render_w, tile_align_w)) / tile_align_w)
+    let max_w = (tile_max_w_for_chip(chip_id).min(align_up_u32(render_w, tile_align_w))
+        / tile_align_w)
         * tile_align_w;
-    let max_h = (ADRENO740_TILE_MAX_H.min(align_up_u32(render_h, tile_align_h)) / tile_align_h)
+    let max_h = (tile_max_h_for_chip(chip_id).min(align_up_u32(render_h, tile_align_h))
+        / tile_align_h)
         * tile_align_h;
     let mut best_w = 0u32;
     let mut best_h = 0u32;

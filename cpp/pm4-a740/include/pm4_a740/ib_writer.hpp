@@ -292,7 +292,14 @@ public:
     NmEmitStatus ensure_a740_3d_static_init();
     [[nodiscard]] bool hw_3d_init_emitted() const { return hw_3d_init_emitted_; }
     [[nodiscard]] uint32_t chip_id() const { return limits_.chip_id; }
+    [[nodiscard]] bool is_a725() const { return limits_.chip_id == NM_ADRENO725_CHIP_ID; }
     [[nodiscard]] bool is_a750() const { return limits_.chip_id == NM_ADRENO750_CHIP_ID; }
+    [[nodiscard]] uint64_t gmem_base() const {
+        return is_a725() ? NM_ADRENO725_GMEM_BASE : NM_ADRENO740_GMEM_BASE;
+    }
+    [[nodiscard]] uint32_t sysmem_color_ccu_offset() const {
+        return is_a725() ? UINT32_C(0x00100000) : UINT32_C(0x00180000);
+    }
 
     // Adreno 750 (a7xx_gen3, has_gmem_vpc_attr_buf = true) VPC/PC attr-buf GMEM configuration
     // (Mesa 85fda3b36405 tu_cmd_buffer.cc:598-621, fd6_gmem_cache.h:97-105). No-op on A740.

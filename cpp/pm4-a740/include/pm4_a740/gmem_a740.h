@@ -18,9 +18,24 @@
 extern "C" {
 #endif
 
+/* Adreno 725 (0x07030002, a7xx_gen1, FD725):
+ *   - GMEM total = 2 MiB (0x200000), num_ccu = 4, gmem_base = 0 (no UCHE GMEM window)
+ *   - GMEM color CCU carveout: 4 * 8 KiB = 0x8000 @ 0x1F8000..0x200000
+ *   - Usable GMEM tile window: 0x1F8000 (Mesa 85fda3b36405 freedreno_devices.py & fd6_gmem_cache.h)
+ *   - Sysmem color CCU offset: 4 * 256 KiB = 0x100000
+ *   - tile_align_w = 64, tile_align_h = 32, tile_max_w = 1024, tile_max_h = 1024
+ */
+#define NM_A725_GMEM_TOTAL_BYTES        UINT32_C(0x00200000) /* 2 MiB */
+#define NM_A725_GMEM_COLOR_CCU_OFFSET   UINT32_C(0x001F8000) /* 2 MiB - 4 * 8 KiB */
+#define NM_A725_GMEM_USABLE_BYTES       UINT32_C(0x001F8000)
+#define NM_A725_SYSMEM_COLOR_CCU_OFFSET UINT32_C(0x00100000) /* 4 * 256 KiB */
+#define NM_A725_TILE_ALIGN_W            UINT32_C(64)
+#define NM_A725_TILE_MAX_W              UINT32_C(1024)
+#define NM_A725_TILE_MAX_H              UINT32_C(1024)
 #define NM_A740_GMEM_TOTAL_BYTES        UINT32_C(0x00300000) /* 3 MiB */
 #define NM_A740_GMEM_COLOR_CCU_OFFSET   UINT32_C(0x002F4000) /* 3 MiB - 6 * 8 KiB */
 #define NM_A740_GMEM_USABLE_BYTES       UINT32_C(0x002F4000)
+#define NM_A740_SYSMEM_COLOR_CCU_OFFSET UINT32_C(0x00180000) /* 6 * 256 KiB */
 /* Adreno 750 (0x43051401, a7xx_gen3, has_gmem_vpc_attr_buf = true):
  *   - GMEM VPC attr buf: 6 * 0xC000 = 0x48000 @ 0x2B8000..0x300000
  *   - GMEM color CCU carveout: 6 * 8 KiB = 0xC000 @ 0x2AC000..0x2B8000

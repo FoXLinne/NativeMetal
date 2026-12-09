@@ -242,6 +242,8 @@ void hash_linked_func(const NmAirLinkedFunction &lf, uint8_t out_hash[32], std::
 
 bool mkdir_p(const std::string &path) {
     if (path.empty()) return false;
+    struct stat existing{};
+    if (::stat(path.c_str(), &existing) == 0 && S_ISDIR(existing.st_mode)) return true;
     std::string cur;
     size_t start = 0;
     if (path[0] == '/') {
@@ -254,13 +256,17 @@ bool mkdir_p(const std::string &path) {
         if (slash > start) {
             if (!cur.empty() && cur.back() != '/') cur.push_back('/');
             cur.append(path, start, slash - start);
+            struct stat st{};
+            if (::stat(cur.c_str(), &st) == 0 && S_ISDIR(st.st_mode)) {
+                start = slash + 1;
+                continue;
+            }
             if (::mkdir(cur.c_str(), 0755) == 0) {
                 struct stat dst{};
                 if (::stat(cur.c_str(), &dst) == 0 && (dst.st_mode & 0555) != 0555) {
                     (void)::chmod(cur.c_str(), 0755);
                 }
             } else if (errno != EEXIST) {
-                struct stat st{};
                 if (::stat(cur.c_str(), &st) != 0 || !S_ISDIR(st.st_mode)) return false;
             }
         }

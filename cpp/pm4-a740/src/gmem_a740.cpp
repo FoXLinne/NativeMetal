@@ -1147,7 +1147,7 @@ NmEmitStatus emit_gmem_store_cp_blit_resolve(nm::pm4::IbWriter &writer,
 
     bool dummy_dis = false;
     const auto gmem_hw_samples = map_gmem_samples(gmem_sample_count, dummy_dis);
-    const uint64_t gmem_va = NM_ADRENO740_GMEM_BASE + static_cast<uint64_t>(gmem_offset);
+    const uint64_t gmem_va = writer.gmem_base() + static_cast<uint64_t>(gmem_offset);
 
     // 1. r2d_coords (full render area; clipped per-tile by GRAS_A2D_SCISSOR + TPL1_A2D_WINDOW_OFFSET).
     const auto d_tl = GRAS_A2D_DEST_TL(A7XX, .x = 0, .y = 0);
@@ -1483,9 +1483,11 @@ NmEmitStatus nm_a740_plan_gmem_tiles_mrt_for_chip_ex(uint32_t chip_id,
         return NM_EMIT_ERR_INVALID_ARGUMENT;
     }
 
-    // Exact Mesa 85fda3b36405 tu_pass.cc:748-835 A740 GMEM layout math:
-    // tile_align_w = 96 (192 if 1bpp), tile_align_h = 32, gmem_align = 8 * 96 * 32 = 24576 B (0x6000).
-    uint32_t tile_align_w = NM_A740_TILE_ALIGN_W;
+    // Exact Mesa 85fda3b36405 tu_pass.cc:748-835 A725/A740/A750 GMEM layout math:
+    // A725: tile_align_w = 64, usable = 0x1F8000, tile_max = 1024x1024.
+    // A740: tile_align_w = 96 (192 if 1bpp), usable = 0x2F4000, tile_max = 2016x2032.
+    const bool is_a725 = (chip_id == NM_ADRENO725_CHIP_ID);
+    uint32_t tile_align_w = is_a725 ? NM_A725_TILE_ALIGN_W : NM_A740_TILE_ALIGN_W;
     uint32_t block_align_shift = 3u;
     if (min_cpp == 1u && (tile_align_w % 64u) != 0u) {
         tile_align_w *= 2u;
@@ -1494,7 +1496,9 @@ NmEmitStatus nm_a740_plan_gmem_tiles_mrt_for_chip_ex(uint32_t chip_id,
     const uint32_t tile_align_h = NM_A740_TILE_ALIGN_H;
     const uint32_t gmem_align = (1u << block_align_shift) * tile_align_w * tile_align_h;
     const uint32_t usable_gmem_bytes =
-        (chip_id == NM_ADRENO750_CHIP_ID) ? NM_A750_GMEM_USABLE_BYTES : NM_A740_GMEM_USABLE_BYTES;
+        is_a725 ? NM_A725_GMEM_USABLE_BYTES
+                : ((chip_id == NM_ADRENO750_CHIP_ID) ? NM_A750_GMEM_USABLE_BYTES
+                                                     : NM_A740_GMEM_USABLE_BYTES);
     uint32_t gmem_blocks = usable_gmem_bytes / gmem_align;
 
     uint32_t rem_cpp = cpp_total;
@@ -1531,11 +1535,13 @@ NmEmitStatus nm_a740_plan_gmem_tiles_mrt_for_chip_ex(uint32_t chip_id,
     // fitting within max_pixels and clamped to A740 tile_max_w (2016) x tile_max_h (2032).
     // Floor max_h down to a multiple of tile_align_h (32 -> max 2016, never 2032 % 32 == 16;
     // Mesa freedreno_devices.py:1079-1082 & tu_util.cc:296-304).
+    const uint32_t chip_tile_max_w = is_a725 ? NM_A725_TILE_MAX_W : NM_A740_TILE_MAX_W;
+    const uint32_t chip_tile_max_h = is_a725 ? NM_A725_TILE_MAX_H : NM_A740_TILE_MAX_H;
     const uint32_t max_w =
-        (std::min(NM_A740_TILE_MAX_W, align_up_u32(rp->render_width, tile_align_w)) / tile_align_w) *
+        (std::min(chip_tile_max_w, align_up_u32(rp->render_width, tile_align_w)) / tile_align_w) *
         tile_align_w;
     const uint32_t max_h =
-        (std::min(NM_A740_TILE_MAX_H, align_up_u32(rp->render_height, tile_align_h)) / tile_align_h) *
+        (std::min(chip_tile_max_h, align_up_u32(rp->render_height, tile_align_h)) / tile_align_h) *
         tile_align_h;
 
     uint32_t best_w = 0u;
@@ -1661,10 +1667,12 @@ NmEmitStatus emit_gmem_pass_preamble(IbWriter &writer,
         st = writer.emit_reg32(ccu_cntl);
         if (st != NM_EMIT_OK) return st;
 
-        // Bit-exact A740 (0x2F4000) / A750 (0x2AC000, below 6*0xC000 VPC attr buf @ 0x2B8000) GMEM CCU carveout.
+        // Bit-exact A725 (0x1F8000) / A740 (0x2F4000) / A750 (0x2AC000) GMEM CCU carveout.
         // Mesa Turnip (tu_cmd_buffer.cc:671,1564-1565,3566-3567) emits these via PKT4, never CRB.
         const uint32_t gmem_ccu_offset =
-            writer.is_a750() ? NM_A750_GMEM_COLOR_CCU_OFFSET : NM_A740_GMEM_COLOR_CCU_OFFSET;
+            writer.is_a725() ? NM_A725_GMEM_COLOR_CCU_OFFSET
+                             : (writer.is_a750() ? NM_A750_GMEM_COLOR_CCU_OFFSET
+                                                 : NM_A740_GMEM_COLOR_CCU_OFFSET);
         const auto ccu_cache = RB_CCU_CACHE_CNTL(
             A7XX,
             .depth_offset_hi = 0,
@@ -2885,7 +2893,7 @@ NmEmitStatus emit_gmem_pass_epilogue(IbWriter &writer) {
         .depth_cache_size = CCU_CACHE_SIZE_FULL,
         .depth_offset = 0,
         .color_cache_size = CCU_CACHE_SIZE_FULL,
-        .color_offset = 0x180000u,
+        .color_offset = writer.sysmem_color_ccu_offset(),
     );
     const auto buf_sys = RB_BUFFER_CNTL(
         A7XX,
