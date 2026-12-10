@@ -67,8 +67,33 @@ bool is_bc_compressed_format(uint16_t fmt) {
         case NM_FMT_BC7_RGBA_UNORM_SRGB:
             return true;
         default:
-            return false;
+            return (fmt >= NM_FMT_ASTC_4x4_SRGB && fmt <= NM_FMT_ASTC_6x6_SRGB) ||
+                   (fmt >= NM_FMT_ASTC_8x5_SRGB && fmt <= NM_FMT_ASTC_12x12_SRGB) ||
+                   (fmt >= NM_FMT_ASTC_4x4_LDR && fmt <= NM_FMT_ASTC_6x6_LDR) ||
+                   (fmt >= NM_FMT_ASTC_8x5_LDR && fmt <= NM_FMT_ASTC_12x12_LDR) ||
+                   (fmt >= NM_FMT_ASTC_4x4_HDR && fmt <= NM_FMT_ASTC_6x6_HDR) ||
+                   (fmt >= NM_FMT_ASTC_8x5_HDR && fmt <= NM_FMT_ASTC_12x12_HDR);
     }
+}
+
+void ubwc_block_dim(uint16_t fmt, uint32_t &bw_out, uint32_t &bh_out) {
+    switch (fmt) {
+        case NM_FMT_ASTC_5x4_SRGB: case NM_FMT_ASTC_5x4_LDR: case NM_FMT_ASTC_5x4_HDR: bw_out = 5u; bh_out = 4u; return;
+        case NM_FMT_ASTC_5x5_SRGB: case NM_FMT_ASTC_5x5_LDR: case NM_FMT_ASTC_5x5_HDR: bw_out = 5u; bh_out = 5u; return;
+        case NM_FMT_ASTC_6x5_SRGB: case NM_FMT_ASTC_6x5_LDR: case NM_FMT_ASTC_6x5_HDR: bw_out = 6u; bh_out = 5u; return;
+        case NM_FMT_ASTC_6x6_SRGB: case NM_FMT_ASTC_6x6_LDR: case NM_FMT_ASTC_6x6_HDR: bw_out = 6u; bh_out = 6u; return;
+        case NM_FMT_ASTC_8x5_SRGB: case NM_FMT_ASTC_8x5_LDR: case NM_FMT_ASTC_8x5_HDR: bw_out = 8u; bh_out = 5u; return;
+        case NM_FMT_ASTC_8x6_SRGB: case NM_FMT_ASTC_8x6_LDR: case NM_FMT_ASTC_8x6_HDR: bw_out = 8u; bh_out = 6u; return;
+        case NM_FMT_ASTC_8x8_SRGB: case NM_FMT_ASTC_8x8_LDR: case NM_FMT_ASTC_8x8_HDR: bw_out = 8u; bh_out = 8u; return;
+        case NM_FMT_ASTC_10x5_SRGB: case NM_FMT_ASTC_10x5_LDR: case NM_FMT_ASTC_10x5_HDR: bw_out = 10u; bh_out = 5u; return;
+        case NM_FMT_ASTC_10x6_SRGB: case NM_FMT_ASTC_10x6_LDR: case NM_FMT_ASTC_10x6_HDR: bw_out = 10u; bh_out = 6u; return;
+        case NM_FMT_ASTC_10x8_SRGB: case NM_FMT_ASTC_10x8_LDR: case NM_FMT_ASTC_10x8_HDR: bw_out = 10u; bh_out = 8u; return;
+        case NM_FMT_ASTC_10x10_SRGB: case NM_FMT_ASTC_10x10_LDR: case NM_FMT_ASTC_10x10_HDR: bw_out = 10u; bh_out = 10u; return;
+        case NM_FMT_ASTC_12x10_SRGB: case NM_FMT_ASTC_12x10_LDR: case NM_FMT_ASTC_12x10_HDR: bw_out = 12u; bh_out = 10u; return;
+        case NM_FMT_ASTC_12x12_SRGB: case NM_FMT_ASTC_12x12_LDR: case NM_FMT_ASTC_12x12_HDR: bw_out = 12u; bh_out = 12u; return;
+        default: break;
+    }
+    if (is_bc_compressed_format(fmt)) { bw_out = 4u; bh_out = 4u; } else { bw_out = 1u; bh_out = 1u; }
 }
 
 uint32_t base_cpp_tiled63(uint16_t fmt) {
@@ -142,7 +167,7 @@ uint32_t base_cpp_tiled63(uint16_t fmt) {
         case NM_FMT_BC6H_RGB_UFLOAT:
         case NM_FMT_BC7_RGBA_UNORM:
         case NM_FMT_BC7_RGBA_UNORM_SRGB:    return 16u;
-        default:                            return 0u;
+        default:                            return is_bc_compressed_format(fmt) ? 16u : 0u;
     }
 }
 
@@ -442,8 +467,10 @@ NmEmitStatus nm_a740_compute_tiled63_layout(uint32_t width,
         pitchalign_rel = 2u;
     }
     const uint32_t pitch_align_bytes = 1u << (pitchalign_rel + 6u);
-    const uint32_t nblocksx = is_bc ? ceil_div_u32(width, 4u) : width;
-    const uint32_t nblocksy = is_bc ? ceil_div_u32(height, 4u) : height;
+    uint32_t bw = 1u, bh = 1u;
+    ubwc_block_dim(pixel_format, bw, bh);
+    const uint32_t nblocksx = is_bc ? ceil_div_u32(width, bw) : width;
+    const uint32_t nblocksy = is_bc ? ceil_div_u32(height, bh) : height;
     const uint64_t raw_row = static_cast<uint64_t>(nblocksx) * static_cast<uint64_t>(cpp);
     const uint64_t pitch_64 = align_up_u64(raw_row, pitch_align_bytes);
     if (pitch_64 > 0x3FFFC0ULL) {

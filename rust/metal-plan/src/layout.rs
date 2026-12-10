@@ -405,6 +405,7 @@ const fn base_cpp_tiled63(pixel_format: u16) -> u32 {
         || pixel_format == PixelFormat::Bc6hRgbUfloat as u16
         || pixel_format == PixelFormat::Bc7RgbaUnorm as u16
         || pixel_format == PixelFormat::Bc7RgbaUnormSrgb as u16
+        || matches!(pixel_format, 186..=190 | 192..=200 | 204..=208 | 210..=218 | 222..=226 | 228..=236)
     {
         16
     } else {
@@ -1315,8 +1316,37 @@ pub const fn format_block_info(pixel_format: u16) -> (u32, u32, u32) {
         || pixel_format == PixelFormat::Bc6hRgbUfloat as u16
         || pixel_format == PixelFormat::Bc7RgbaUnorm as u16
         || pixel_format == PixelFormat::Bc7RgbaUnormSrgb as u16
+        || pixel_format == PixelFormat::Astc4x4Srgb as u16
+        || pixel_format == PixelFormat::Astc4x4Ldr as u16
+        || pixel_format == PixelFormat::Astc4x4Hdr as u16
     {
         (4, 4, 16)
+    } else if matches!(pixel_format, 187 | 205 | 223) {
+        (5, 4, 16)
+    } else if matches!(pixel_format, 188 | 206 | 224) {
+        (5, 5, 16)
+    } else if matches!(pixel_format, 189 | 207 | 225) {
+        (6, 5, 16)
+    } else if matches!(pixel_format, 190 | 208 | 226) {
+        (6, 6, 16)
+    } else if matches!(pixel_format, 192 | 210 | 228) {
+        (8, 5, 16)
+    } else if matches!(pixel_format, 193 | 211 | 229) {
+        (8, 6, 16)
+    } else if matches!(pixel_format, 194 | 212 | 230) {
+        (8, 8, 16)
+    } else if matches!(pixel_format, 195 | 213 | 231) {
+        (10, 5, 16)
+    } else if matches!(pixel_format, 196 | 214 | 232) {
+        (10, 6, 16)
+    } else if matches!(pixel_format, 197 | 215 | 233) {
+        (10, 8, 16)
+    } else if matches!(pixel_format, 198 | 216 | 234) {
+        (10, 10, 16)
+    } else if matches!(pixel_format, 199 | 217 | 235) {
+        (12, 10, 16)
+    } else if matches!(pixel_format, 200 | 218 | 236) {
+        (12, 12, 16)
     } else {
         let bpp = bytes_per_pixel(pixel_format);
         if bpp > 0 {

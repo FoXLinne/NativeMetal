@@ -398,7 +398,34 @@ uint16_t bc_raw_copy_alias_format(uint16_t fmt) {
         case NM_FMT_BC7_RGBA_UNORM_SRGB:
             return NM_FMT_RGBA32_UINT; // 16 bytes per 4x4 block
         default:
+            if ((fmt >= NM_FMT_ASTC_4x4_SRGB && fmt <= NM_FMT_ASTC_6x6_SRGB) ||
+                (fmt >= NM_FMT_ASTC_8x5_SRGB && fmt <= NM_FMT_ASTC_12x12_SRGB) ||
+                (fmt >= NM_FMT_ASTC_4x4_LDR && fmt <= NM_FMT_ASTC_6x6_LDR) ||
+                (fmt >= NM_FMT_ASTC_8x5_LDR && fmt <= NM_FMT_ASTC_12x12_LDR) ||
+                (fmt >= NM_FMT_ASTC_4x4_HDR && fmt <= NM_FMT_ASTC_6x6_HDR) ||
+                (fmt >= NM_FMT_ASTC_8x5_HDR && fmt <= NM_FMT_ASTC_12x12_HDR)) {
+                return NM_FMT_RGBA32_UINT; // 16 bytes per ASTC block
+            }
             return NM_FMT_NONE;
+    }
+}
+
+void bc_copy_block_dim(uint16_t fmt, uint32_t &bw_out, uint32_t &bh_out) {
+    switch (fmt) {
+        case NM_FMT_ASTC_5x4_SRGB: case NM_FMT_ASTC_5x4_LDR: case NM_FMT_ASTC_5x4_HDR: bw_out = 5u; bh_out = 4u; return;
+        case NM_FMT_ASTC_5x5_SRGB: case NM_FMT_ASTC_5x5_LDR: case NM_FMT_ASTC_5x5_HDR: bw_out = 5u; bh_out = 5u; return;
+        case NM_FMT_ASTC_6x5_SRGB: case NM_FMT_ASTC_6x5_LDR: case NM_FMT_ASTC_6x5_HDR: bw_out = 6u; bh_out = 5u; return;
+        case NM_FMT_ASTC_6x6_SRGB: case NM_FMT_ASTC_6x6_LDR: case NM_FMT_ASTC_6x6_HDR: bw_out = 6u; bh_out = 6u; return;
+        case NM_FMT_ASTC_8x5_SRGB: case NM_FMT_ASTC_8x5_LDR: case NM_FMT_ASTC_8x5_HDR: bw_out = 8u; bh_out = 5u; return;
+        case NM_FMT_ASTC_8x6_SRGB: case NM_FMT_ASTC_8x6_LDR: case NM_FMT_ASTC_8x6_HDR: bw_out = 8u; bh_out = 6u; return;
+        case NM_FMT_ASTC_8x8_SRGB: case NM_FMT_ASTC_8x8_LDR: case NM_FMT_ASTC_8x8_HDR: bw_out = 8u; bh_out = 8u; return;
+        case NM_FMT_ASTC_10x5_SRGB: case NM_FMT_ASTC_10x5_LDR: case NM_FMT_ASTC_10x5_HDR: bw_out = 10u; bh_out = 5u; return;
+        case NM_FMT_ASTC_10x6_SRGB: case NM_FMT_ASTC_10x6_LDR: case NM_FMT_ASTC_10x6_HDR: bw_out = 10u; bh_out = 6u; return;
+        case NM_FMT_ASTC_10x8_SRGB: case NM_FMT_ASTC_10x8_LDR: case NM_FMT_ASTC_10x8_HDR: bw_out = 10u; bh_out = 8u; return;
+        case NM_FMT_ASTC_10x10_SRGB: case NM_FMT_ASTC_10x10_LDR: case NM_FMT_ASTC_10x10_HDR: bw_out = 10u; bh_out = 10u; return;
+        case NM_FMT_ASTC_12x10_SRGB: case NM_FMT_ASTC_12x10_LDR: case NM_FMT_ASTC_12x10_HDR: bw_out = 12u; bh_out = 10u; return;
+        case NM_FMT_ASTC_12x12_SRGB: case NM_FMT_ASTC_12x12_LDR: case NM_FMT_ASTC_12x12_HDR: bw_out = 12u; bh_out = 12u; return;
+        default: bw_out = 4u; bh_out = 4u; return;
     }
 }
 
@@ -5646,16 +5673,18 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                     if (cp.tex_layout == NM_LAYOUT_UBWC_4) {
                         return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
                     }
-                    if ((cp.origin_x & 3u) != 0u || (cp.origin_y & 3u) != 0u) {
+                    uint32_t bw = 4u, bh = 4u;
+                    bc_copy_block_dim(cp.pixel_format, bw, bh);
+                    if ((cp.origin_x % bw) != 0u || (cp.origin_y % bh) != 0u) {
                         return NM_EMIT_ERR_INVALID_ALIGNMENT;
                     }
                     cp.pixel_format = bc_alias;
-                    cp.tex_width = (cp.tex_width + 3u) / 4u;
-                    cp.tex_height = (cp.tex_height + 3u) / 4u;
-                    cp.origin_x /= 4u;
-                    cp.origin_y /= 4u;
-                    cp.copy_width = (cp.copy_width + 3u) / 4u;
-                    cp.copy_height = (cp.copy_height + 3u) / 4u;
+                    cp.tex_width = (cp.tex_width + bw - 1u) / bw;
+                    cp.tex_height = (cp.tex_height + bh - 1u) / bh;
+                    cp.origin_x /= bw;
+                    cp.origin_y /= bh;
+                    cp.copy_width = (cp.copy_width + bw - 1u) / bw;
+                    cp.copy_height = (cp.copy_height + bh - 1u) / bh;
                 }
                 enum a3xx_color_swap fmt_swap{};
                 enum a6xx_2d_ifmt fmt_ifmt{};
@@ -6619,6 +6648,7 @@ NmEmitStatus serialize_segmented_batch_to_rd(const SegmentedBatch &batch,
     const uint32_t ib2_pkt7_hdr = pm4_pkt7_hdr(static_cast<uint8_t>(CP_INDIRECT_BUFFER), 3u);
     const uint32_t load_tex_pkt7_hdr = pm4_pkt7_hdr(static_cast<uint8_t>(CP_LOAD_STATE6_FRAG), 3u);
     const uint32_t ps_tex_base_pkt4_hdr = pm4_pkt4_hdr(REG_A6XX_SP_PS_TEXMEMOBJ_BASE, 2u);
+    const uint32_t cs_base_pkt4_hdr = pm4_pkt4_hdr(REG_A6XX_SP_CS_BASE, 2u);
     const uint32_t load_tex_state_mask =
         CP_LOAD_STATE6_0_STATE_TYPE__MASK |
         CP_LOAD_STATE6_0_STATE_SRC__MASK |
@@ -6714,6 +6744,11 @@ NmEmitStatus serialize_segmented_batch_to_rd(const SegmentedBatch &batch,
             }
             if (!ok && prev1 == ps_tex_base_pkt4_hdr &&
                 (p->ib2_word_count % 16u) == 0u && p->ib2_word_count <= 128u) {
+                pkt_start = p->ib1_word_offset - 1u;
+                pkt_end = p->ib1_word_offset + 2u;
+                ok = true;
+            }
+            if (!ok && prev1 == cs_base_pkt4_hdr && p->ib2_word_count == 32u) {
                 pkt_start = p->ib1_word_offset - 1u;
                 pkt_end = p->ib1_word_offset + 2u;
                 ok = true;

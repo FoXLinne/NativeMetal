@@ -7961,7 +7961,7 @@ void test_mesa_tu6_emit_flushes_barrier_and_gmem_epilogue_order() {
         return -1;
     };
 
-    for (const uint32_t chip_id : {NM_ADRENO740_CHIP_ID, NM_ADRENO750_CHIP_ID}) {
+    for (const uint32_t chip_id : {NM_ADRENO725_CHIP_ID, NM_ADRENO740_CHIP_ID, NM_ADRENO750_CHIP_ID}) {
         const bool is_a750 = (chip_id == NM_ADRENO750_CHIP_ID);
         nm::pm4::IbLimits lim{};
         lim.emit_ib1_preamble = false;
@@ -8029,7 +8029,46 @@ void test_mesa_tu6_emit_flushes_barrier_and_gmem_epilogue_order() {
             assert(wmw > 0 && wfi1 == wmw + 1);
             assert(uche_inv > wfi1 && wfi2 > uche_inv && wfi3 < 0);
         }
+
+        // 4. An A2D upload writes through CCU/blit caches. Texture consumers
+        // must invalidate after the upload's writeback completes.
+        {
+            nm::pm4::IbWriter w(lim);
+            assert(w.ensure_budget(128u, 0u, 0u, NM_IB_SEG_CONTAINS_BLIT) == NM_EMIT_OK);
+            assert(w.emit_a740_barrier(true, true, true) == NM_EMIT_OK);
+            const uint32_t blit = static_cast<uint32_t>(CP_BLIT_0(.op = BLIT_OP_SCALE).value);
+            assert(w.emit_pkt7(CP_BLIT, &blit, 1u) == NM_EMIT_OK);
+            const size_t start = w.word_count();
+            assert(w.emit_a740_barrier_ex(true, true, true, NM_STAGE_BLIT, NM_STAGE_FRAGMENT, 2u) == NM_EMIT_OK);
+            nm::pm4::SegmentedBatch batch{};
+            assert(w.finish(batch) == NM_EMIT_OK);
+            auto ops = decode_ops(std::vector<uint32_t>(batch.words.begin() + start, batch.words.end()));
+            const int clean = find_event(ops, static_cast<uint32_t>(CCU_RESOLVE_CLEAN));
+            const int first_wait = find_op(ops, CP_WAIT_FOR_IDLE);
+            const int invalidate = find_event(ops, static_cast<uint32_t>(CACHE_INVALIDATE7));
+            assert(clean >= 0 && first_wait > clean && invalidate > first_wait);
+            assert(find_op(ops, CP_WAIT_FOR_IDLE, first_wait + 1) > invalidate);
+        }
+
+        // 5. Pure UCHE writes retain one wait and avoid CCU maintenance.
+        {
+            nm::pm4::IbWriter w(lim);
+            assert(w.ensure_budget(128u, 0u, 0u, NM_IB_SEG_CONTAINS_COMPUTE) == NM_EMIT_OK);
+            assert(w.emit_a740_barrier(true, true, true) == NM_EMIT_OK);
+            const uint32_t dispatch[4] = {0u, 1u, 1u, 1u};
+            assert(w.emit_pkt7(CP_EXEC_CS, dispatch, 4u) == NM_EMIT_OK);
+            const size_t start = w.word_count();
+            assert(w.emit_a740_barrier(true, true, false) == NM_EMIT_OK);
+            nm::pm4::SegmentedBatch batch{};
+            assert(w.finish(batch) == NM_EMIT_OK);
+            auto ops = decode_ops(std::vector<uint32_t>(batch.words.begin() + start, batch.words.end()));
+            const int wait = find_op(ops, CP_WAIT_FOR_IDLE);
+            assert(wait >= 0 && find_op(ops, CP_WAIT_FOR_IDLE, wait + 1) < 0);
+            assert(find_event(ops, static_cast<uint32_t>(CCU_CLEAN_COLOR)) < 0);
+            assert(find_event(ops, static_cast<uint32_t>(CCU_CLEAN_DEPTH)) < 0);
+        }
     }
+    std::printf("PASS: CCU producer completion before consumer invalidation; UCHE-only single wait\n");
 }
 
 void test_nm02_gmem_ib2_outlining_and_guardrails() {
@@ -13659,6 +13698,74 @@ void test_occlusion_queries() {
 }
 
 int main(int argc, char **argv) {
+    // FD725's startup dispatch is per segment and BR/LPAC-only. Its shader
+    // travels in the submission BO tail, including across capacity splits.
+    for (uint32_t chip : {NM_ADRENO725_CHIP_ID, NM_ADRENO740_CHIP_ID, NM_ADRENO750_CHIP_ID}) {
+        nm::pm4::IbLimits limits{};
+        limits.chip_id = chip;
+        limits.max_dwords_per_ib = 1024u;
+        {
+            nm::pm4::IbWriter empty(limits);
+            assert(empty.ensure_budget(1u, 0u, 0u, 0u) == NM_EMIT_OK);
+            assert(empty.prepare_segment_for_pass(2048u, 0u, 0u, 0u) == NM_EMIT_OK);
+            nm::pm4::SegmentedBatch initial{};
+            assert(empty.finish(initial) == NM_EMIT_OK);
+            assert(initial.segments.size() == 1u);
+        }
+        nm::pm4::IbWriter writer(limits);
+        const uint32_t padding[400] = {};
+        assert(writer.ensure_budget(401u, 0u, 0u, 0u) == NM_EMIT_OK);
+        assert(writer.emit_pkt7(CP_NOP, padding, 400u) == NM_EMIT_OK);
+        assert(writer.ensure_budget(401u, 0u, 0u, 0u) == NM_EMIT_OK);
+        nm::pm4::SegmentedBatch batch{};
+        assert(writer.finish(batch) == NM_EMIT_OK);
+        assert(batch.segments.size() == 2u);
+        if (chip == NM_ADRENO725_CHIP_ID) {
+            assert(batch.ib2_patches.size() == 2u);
+            assert(batch.ib2_words.size() == 64u);
+            for (const auto &patch : batch.ib2_patches) {
+                const auto &seg = batch.segments[patch.segment_index];
+                assert(seg.word_count + 32u + 15u <= limits.max_dwords_per_ib);
+                assert(patch.ib2_word_count == 32u);
+                assert(batch.words[seg.word_offset + patch.ib1_word_offset - 1u] ==
+                       pm4_pkt4_hdr(REG_A6XX_SP_CS_BASE, 2u));
+                assert(batch.words[seg.word_offset + patch.ib1_word_offset - 1u] == 0x48a9b402u);
+                assert(batch.ib2_words[patch.ib2_word_offset] == 0x00040000u);
+                assert(batch.ib2_words[patch.ib2_word_offset + 9u] == 0x03000000u);
+                std::vector<uint32_t> words(batch.words.begin() + seg.word_offset,
+                                            batch.words.begin() + seg.word_offset + seg.word_count);
+                uint32_t value = 0u;
+                assert(::last_reg_value(words, SP_CS_NDRANGE_1(A7XX, .dword = 0).reg, &value));
+                assert(value == 3072u);
+                bool condition_seen = false;
+                for (size_t i = 0; i < words.size();) {
+                    const uint32_t header = words[i];
+                    const uint32_t count = (header >> 28u) == 4u ? header & 0x7fu : header & 0x7fffu;
+                    if ((header >> 28u) == 7u && ((header >> 16u) & 0x7fu) == CP_COND_REG_EXEC) {
+                        assert(words[i + 1u] == (CP_COND_REG_EXEC_0_MODE(THREAD_MODE) |
+                               CP_COND_REG_EXEC_0_BR | CP_COND_REG_EXEC_0_LPAC));
+                        assert(words[i + 2u] == 51u);
+                        assert(((words[i + 3u + words[i + 2u]] >> 16u) & 0x7fu) == CP_THREAD_CONTROL);
+                        condition_seen = true;
+                    }
+                    i += count + 1u;
+                }
+                assert(condition_seen);
+            }
+            std::vector<uint8_t> rd;
+            assert(nm::pm4::serialize_segmented_batch_to_rd(batch, 0x100000000ULL, rd) == NM_EMIT_OK);
+        } else {
+            assert(batch.ib2_patches.empty());
+        }
+    }
+    if (argc >= 2 && std::strcmp(argv[1], "--a725-start-only") == 0) {
+        std::printf("PASS: FD725 startup dispatch, BR/LPAC condition, shader tail relocation and capacity split\n");
+        return 0;
+    }
+    if (argc >= 2 && std::strcmp(argv[1], "--gpu-transfer-sync-only") == 0) {
+        test_mesa_tu6_emit_flushes_barrier_and_gmem_epilogue_order();
+        return 0;
+    }
     const char *full_rd = (argc >= 2) ? argv[1] : nullptr;
     const char *split_rd = (argc >= 3) ? argv[2] : nullptr;
     const char *rd_3d = (argc >= 4) ? argv[3] : nullptr;

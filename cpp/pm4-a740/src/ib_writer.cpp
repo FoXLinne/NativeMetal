@@ -254,7 +254,7 @@ NmEmitStatus IbWriter::ensure_budget(uint32_t worst_case_dwords, uint32_t new_bo
     const uint32_t post_ovh = post_barrier_reserve_dwords();
     const uint64_t min_fresh_bo = segment_bo_dwords(
         static_cast<uint64_t>(worst_case_dwords) + preamble_ovh + post_ovh,
-        extra_ib2_pad);
+        extra_ib2_pad + preamble_tail_dwords());
     if (min_fresh_bo > limits_.max_dwords_per_ib ||
         new_bo_refs > limits_.max_bo_refs_per_ib ||
         new_relocs > limits_.max_relocs_per_ib) {
@@ -283,7 +283,7 @@ NmEmitStatus IbWriter::ensure_budget(uint32_t worst_case_dwords, uint32_t new_bo
         }
         const uint64_t fresh_bo_dw = segment_bo_dwords(
             static_cast<uint64_t>(worst_case_dwords) + fresh_overhead + post_ovh,
-            extra_ib2_pad);
+            extra_ib2_pad + preamble_tail_dwords());
         if (fresh_bo_dw > limits_.max_dwords_per_ib) {
             return NM_EMIT_ERR_OUT_OF_CAPACITY;
         }
@@ -330,7 +330,7 @@ NmEmitStatus IbWriter::prepare_segment_for_pass(uint32_t est_dwords, uint32_t ne
     const uint32_t preamble_ovh = limits_.emit_ib1_preamble ? ib1_preamble_dwords() : 0u;
     const bool has_prior_work =
         (current_segment_dwords() > preamble_ovh) ||
-        (current_segment_ib2_dwords() > 0u) ||
+        (current_segment_ib2_dwords() > preamble_tail_dwords()) ||
         (current_segment_bo_refs() > 0u) ||
         (current_segment_relocs() > 0u);
     if (!has_prior_work) {
@@ -964,9 +964,16 @@ NmEmitStatus IbWriter::emit_a740_barrier_ex(bool flush_writes, bool invalidate_r
 
     const bool need_inv = want_ccu_inv || want_uche_inv;
     if (fast_sync) {
-        // Mesa Turnip tu6_emit_flushes (tu_cmd_buffer.cc:374-416):
-        // On Adreno 7xx, CP_EVENT_WRITE7 cache events execute in strict pipeline FIFO order,
-        // so cleans + invalidates coalesce behind a SINGLE CP_WAIT_MEM_WRITES + CP_WAIT_FOR_IDLE!
+        // Complete CCU color/depth/blit writeback before invalidating the caches
+        // used by the consumer. Match the producer/consumer ordering of
+        // emit_a740_fb_fetch_barrier(); UCHE-only barriers keep the single wait.
+        const bool drain_ccu = want_ccu_clean && need_inv;
+        if (drain_ccu) {
+            NmEmitStatus st = emit_pkt7(CP_WAIT_MEM_WRITES, nullptr, 0);
+            if (st != NM_EMIT_OK) return st;
+            st = emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
+            if (st != NM_EMIT_OK) return st;
+        }
         if (need_inv) {
             if (want_ccu_inv) {
                 if (has_dirty_ccu_color) {
@@ -982,7 +989,7 @@ NmEmitStatus IbWriter::emit_a740_barrier_ex(bool flush_writes, bool invalidate_r
                 NmEmitStatus st = emit_ev(CACHE_INVALIDATE7);
                 if (st != NM_EMIT_OK) return st;
             }
-            if (did_clean) {
+            if (did_clean && !drain_ccu) {
                 g_fs_wfi_saved.fetch_add(1u, std::memory_order_relaxed);
             }
         }
@@ -1378,6 +1385,11 @@ NmEmitStatus IbWriter::ensure_a740_3d_static_init() {
         if (st != NM_EMIT_OK) return st;
     }
 
+    if (a725) {
+        st = emit_a725_cmdbuf_start_quirk();
+        if (st != NM_EMIT_OK) return st;
+    }
+
     // After shared BOTH-thread static init completes, switch to BR-only with concurrent binning
     // disabled (Mesa tu_cmd_buffer.cc:2536, golden 01_desktop_idle__pid169__sub1.txt:261-262).
     const uint32_t br_only =
@@ -1387,6 +1399,83 @@ NmEmitStatus IbWriter::ensure_a740_3d_static_init() {
     if (st != NM_EMIT_OK) return st;
 
     hw_3d_init_emitted_ = true;
+    return NM_EMIT_OK;
+}
+
+NmEmitStatus IbWriter::emit_a725_cmdbuf_start_quirk() {
+    // Mesa 85fda3b36405: tu_init_cmdbuf_start_a725_quirk + tu_init_hw.
+    // FD725 requires this dispatch at each command-buffer start. Mesa documents
+    // the workaround's effect as unknown; keep its shader and register values.
+    // The shader lives in the submission BO's data tail and shares its lifetime.
+    const uint32_t shader[32] = {
+        0x00040000u, 0x40600000u, 0x00050001u, 0x40600001u,
+        0x00060002u, 0x40600002u, 0x00070003u, 0x40600003u,
+        0x00000000u, 0x03000000u,
+    };
+    uint32_t shader_offset = 0u;
+    NmEmitStatus st = append_ib2_block(shader, 32u, &shader_offset);
+    if (st != NM_EMIT_OK) return st;
+
+    const size_t cond_offset = batch_.words.size();
+    const uint32_t cond[2] = {
+        CP_COND_REG_EXEC_0_MODE(THREAD_MODE) | CP_COND_REG_EXEC_0_BR | CP_COND_REG_EXEC_0_LPAC,
+        0u,
+    };
+    st = emit_pkt7(CP_COND_REG_EXEC, cond, 2u);
+    if (st != NM_EMIT_OK) return st;
+    const size_t body_offset = batch_.words.size();
+    const struct fd_reg_pair regs[] = {
+        SP_UPDATE_CNTL(A7XX, .vs_state = true, .hs_state = true, .ds_state = true,
+                       .gs_state = true, .fs_state = true, .gfx_uav = true,
+                       .cs_bindless = 0xff, .gfx_bindless = 0xff),
+        SP_CS_CONST_CONFIG(A7XX, .constlen = 4, .enabled = true),
+        A6XX_SP_CS_CONFIG(.enabled = true),
+        A6XX_SP_CS_CNTL_0(.threadmode = MULTI, .threadsize = THREAD128, .mergedregs = true),
+        A6XX_SP_CS_CNTL_1(.shared_size = 1),
+        SP_CS_KERNEL_GROUP_X(A7XX, .dword = 1),
+        SP_CS_KERNEL_GROUP_Y(A7XX, .dword = 1),
+        SP_CS_KERNEL_GROUP_Z(A7XX, .dword = 1),
+        A6XX_SP_CS_INSTR_SIZE(.sp_cs_instr_size = 1),
+        A6XX_SP_CS_TSIZE(.dword = 0),
+        A6XX_SP_CS_USIZE(.dword = 0),
+        SP_CS_WGE_CNTL(A7XX, .linearlocalidregid = 0xfc, .threadsize = THREAD128,
+                      .workgrouprastorderzfirsten = true, .wgtilewidth = 4, .wgtileheight = 17),
+        A6XX_SP_CS_WIE_CNTL_0(.wgidconstid = 0xcf, .wgsizeconstid = 0xc0,
+                            .wgoffsetconstid = 0xfc, .localidregid = 0xfc),
+        SP_CS_WIE_CNTL_1(A7XX, .linearlocalidregid = 0xfc, .threadsize = THREAD128,
+                        .workitemrastorder = WORKITEMRASTORDER_TILED),
+        SP_CS_HYSTERESIS(A7XX, .dword = 0),
+    };
+    for (const auto &reg : regs) {
+        st = emit_reg32(reg);
+        if (st != NM_EMIT_OK) return st;
+    }
+    const uint32_t ndrange[7] = {
+        static_cast<uint32_t>(SP_CS_NDRANGE_0(A7XX, .kerneldim = 3,
+                .localsizex = 255, .localsizey = 1, .localsizez = 1).value),
+        3072u, 0u, 1u, 0u, 1u, 0u,
+    };
+    st = emit_pkt4(SP_CS_NDRANGE_0(A7XX, .dword = 0).reg, ndrange, 7u);
+    if (st != NM_EMIT_OK) return st;
+    st = emit_reg32(SP_CS_NDRANGE_7(A7XX, .localsizex = 255, .localsizey = 0, .localsizez = 0));
+    if (st != NM_EMIT_OK) return st;
+    st = emit_reg32(A6XX_SP_CS_PROGRAM_COUNTER_OFFSET(.sp_cs_program_counter_offset = 0));
+    if (st != NM_EMIT_OK) return st;
+
+    // SP_CS_BASE requires 32-byte alignment; tail blocks are aligned to 64 bytes
+    // by both the XNU uploader and the RD exporter.
+    const uint32_t base_patch = batch_.segments.back().word_count + 1u;
+    const uint32_t base[2] = {0u, 0u};
+    st = emit_pkt4(REG_A6XX_SP_CS_BASE, base, 2u);
+    if (st != NM_EMIT_OK) return st;
+    batch_.ib2_patches.push_back({batch_.segments.back().ib_index, base_patch, shader_offset, 32u});
+    const uint32_t dispatch[4] = {0u, 12u, 1u, 1u};
+    st = emit_pkt7(CP_EXEC_CS, dispatch, 4u);
+    if (st != NM_EMIT_OK) return st;
+    st = emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0u);
+    if (st != NM_EMIT_OK) return st;
+    batch_.words[cond_offset + 2u] = RENDER_MODE_CP_COND_REG_EXEC_1_DWORDS(
+        static_cast<uint32_t>(batch_.words.size() - body_offset));
     return NM_EMIT_OK;
 }
 

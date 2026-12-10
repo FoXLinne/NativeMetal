@@ -43,6 +43,12 @@ rust/metal-plan/                 Platform-agnostic render-pass / GMEM / UBWC4 / 
 
 ## Offline Verification
 
+The FD725 (`0x07030002`) preamble follows pinned Mesa's
+`cmdbuf_start_a725_quirk`: a BR/LPAC startup compute dispatch on every IB1
+segment. Its padded shader is stored in the submission BO tail, with a
+validated `SP_CS_BASE` relocation. Mesa records the workaround's effect as
+unknown. Dynamic rendering qualification is tracked by the device repository.
+
 ```bash
 python3 tools/verify_schemas.py
 python3 tools/run_cpp_tests.py

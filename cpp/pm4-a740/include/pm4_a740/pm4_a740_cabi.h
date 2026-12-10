@@ -70,9 +70,10 @@ typedef struct NmPm4OqConfig {
     NmResourceToken scratch_token;/* optional BO token (id != 0 -> added to segment bo_refs iff OQ emitted) */
 } NmPm4OqConfig;
 
-/* Intra-BO IB2 relocation entry emitted when NM_PM4_EMIT_FLAG_GMEM_IB2 outlines a multi-tile
- * GMEM draw body. `ib1_word_offset` points to payload[0] (`IB_BASE_LO`) of a 4-dword
- * `CP_INDIRECT_BUFFER` (0x3f) packet inside `segments[segment_index]`. */
+/* Intra-BO tail relocation for an IB2 body, texture descriptors, or the 32-dword
+ * FD725 startup shader. `ib1_word_offset` points to the address low word in an
+ * allowed packet inside `segments[segment_index]`; the uploader validates the
+ * packet and places the referenced tail block at 64-byte alignment. */
 typedef struct NmPm4Ib2Patch {
     uint32_t segment_index;
     uint32_t ib1_word_offset;

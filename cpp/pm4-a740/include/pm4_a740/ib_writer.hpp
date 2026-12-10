@@ -329,13 +329,17 @@ private:
         return ((ib1_dw + (kIb2AlignDwords - 1ULL)) & ~uint64_t(kIb2AlignDwords - 1ULL)) + ib2_padded_dw;
     }
     [[nodiscard]] uint32_t ib1_preamble_dwords() const {
-        return is_a750() ? kIb1PreambleDwordsA750 : kIb1PreambleDwordsA740;
+        return is_a750() ? kIb1PreambleDwordsA750 : kIb1PreambleDwordsA740 + (is_a725() ? 54u : 0u);
     }
     [[nodiscard]] uint32_t state_restore_reserve_dwords() const {
-        return is_a750() ? kStateRestoreReserveDwordsA750 : kStateRestoreReserveDwordsA740;
+        return is_a750() ? kStateRestoreReserveDwordsA750 : kStateRestoreReserveDwordsA740 + (is_a725() ? 54u : 0u);
+    }
+    [[nodiscard]] uint32_t preamble_tail_dwords() const {
+        return limits_.emit_ib1_preamble && is_a725() ? 32u : 0u;
     }
 
     NmEmitStatus open_segment(bool is_continuation);
+    NmEmitStatus emit_a725_cmdbuf_start_quirk();
     NmEmitStatus close_current_segment(bool emit_post_barrier);
     NmEmitStatus claim_ib1_words(uint32_t count);
     void append_claimed_words(const uint32_t *words, uint32_t count);
