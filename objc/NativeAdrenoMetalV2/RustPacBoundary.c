@@ -6,6 +6,7 @@
 #include <dlfcn.h>
 #include <pthread.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unwind.h>
@@ -92,9 +93,47 @@ static void nm_ios_iokit_init(void) {
     g_nm_IOConnectUnmapMemory64 = (nm_fn_IOConnectUnmapMemory64)dlsym(h, "IOConnectUnmapMemory64");
 }
 
+static uint32_t g_nm_accel_service = 0;
+static uint32_t g_nm_owning_task = 0;
+static pthread_mutex_t g_nm_row_mutex = PTHREAD_MUTEX_INITIALIZER;
+static uint32_t g_nm_row_seq = 0;
+
 int nm_ios_IOServiceOpen(uint32_t service, uint32_t owning_task, uint32_t open_type, uint32_t *connect) {
     pthread_once(&g_nm_ios_iokit_once, nm_ios_iokit_init);
+    if (service != 0 && open_type == 0x4147u) {
+        g_nm_accel_service = service;
+        g_nm_owning_task = owning_task;
+    }
     return g_nm_IOServiceOpen ? g_nm_IOServiceOpen(service, owning_task, open_type, connect) : -536870201;
+}
+
+void nm_ios_log_error_row(const char *msg) {
+    if (!msg || !msg[0] || !g_nm_accel_service || !g_nm_IOServiceOpen) return;
+    const char *prog = getprogname();
+    if (!prog) prog = "?";
+    unsigned base = 38u, span = 10u;
+    if (!strcmp(prog, "backboardd")) { base = 0u; span = 8u; }
+    else if (strstr(prog, "WebKit")) { base = 8u; span = 12u; }
+    else if (strstr(prog, "Safari")) { base = 20u; span = 6u; }
+    else if (strstr(prog, "Books")) { base = 26u; span = 6u; }
+    else if (strstr(prog, "Photo") || strstr(prog, "Slide") || strstr(prog, "media")) { base = 32u; span = 6u; }
+    pthread_mutex_lock(&g_nm_row_mutex);
+    const unsigned idx = g_nm_row_seq++;
+    unsigned row = base + (idx % span);
+    char line[96];
+    snprintf(line, sizeof(line), "%.12s#%u:%s", prog, idx, msg);
+    uint32_t dummy = 0;
+    (void)g_nm_IOServiceOpen(g_nm_accel_service, g_nm_owning_task, 0x4147C000u | (row & 0x3fu), &dummy);
+    const size_t len = strlen(line);
+    for (size_t i = 0; i < len; i += 2u) {
+        unsigned c0 = (unsigned)(unsigned char)line[i] & 0x7fu;
+        unsigned c1 = (i + 1u < len) ? ((unsigned)(unsigned char)line[i + 1u] & 0x7fu) : 0u;
+        if (c0 < 0x20u) c0 = ' ';
+        if (c1 && c1 < 0x20u) c1 = ' ';
+        (void)g_nm_IOServiceOpen(g_nm_accel_service, g_nm_owning_task,
+                                 0x41478000u | (c0 << 7u) | c1, &dummy);
+    }
+    pthread_mutex_unlock(&g_nm_row_mutex);
 }
 
 int nm_ios_IOServiceClose(uint32_t connect) {
