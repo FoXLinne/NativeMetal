@@ -875,7 +875,8 @@ impl XnuAdrenoTransport for MockXnuTransport {
                     }
                 }
                 let require_uncached = req.reserved == crate::abi::map_flag::REQUIRE_UNCACHED;
-                if req.reserved != 0 && !require_uncached {
+                let auto_uncached = req.reserved == crate::abi::map_flag::AUTO_UNCACHED;
+                if req.reserved != 0 && !require_uncached && !auto_uncached {
                     return Err(XnuAdrenoError::IoKitError {
                         method: method::BO_MAP,
                         status: 0xe000_02c2u32 as i32, // kIOReturnBadArgument
@@ -900,10 +901,31 @@ impl XnuAdrenoTransport for MockXnuTransport {
                         });
                     }
                 }
+                if auto_uncached
+                    && ((self.params_flags & params_flags::IMPORT_AUTO_UNCACHED) == 0
+                        || imp_ptr.is_none())
+                {
+                    return Err(XnuAdrenoError::IoKitError {
+                        method: method::BO_MAP,
+                        status: 0xe000_02c2u32 as i32, // kIOReturnBadArgument
+                    });
+                }
+                let auto_uncached_hit = auto_uncached && self.mock_import_is_uncached;
+                let eff_permissions = if auto_uncached_hit {
+                    req.permissions | crate::abi::map_perm::WRITE
+                } else {
+                    req.permissions
+                };
+                let eff_writeback = if auto_uncached_hit { 0 } else { req.writeback };
+                let eff_shareability = if auto_uncached_hit {
+                    crate::abi::map_perm::SHARE_OUTER
+                } else {
+                    req.shareability
+                };
                 if (self.reject_rw_coherent_map || self.mock_import_is_uncached)
                     && imp_ptr.is_some()
-                    && (req.permissions & crate::abi::map_perm::WRITE) != 0
-                    && req.writeback != 0
+                    && (eff_permissions & crate::abi::map_perm::WRITE) != 0
+                    && eff_writeback != 0
                 {
                     return Err(XnuAdrenoError::IoKitError {
                         method: method::BO_MAP,
@@ -912,12 +934,14 @@ impl XnuAdrenoTransport for MockXnuTransport {
                 }
                 let bo = self.bos.get_mut(&req.handle).ok_or(XnuAdrenoError::InvalidBoHandle)?;
                 bo.iova = Some(req.iova);
-                bo.mapped_permissions = req.permissions;
-                self.last_mapped_permissions = Some(req.permissions);
-                self.last_mapped_writeback = Some(req.writeback);
-                self.last_mapped_shareability = Some(req.shareability);
+                bo.mapped_permissions = eff_permissions;
+                self.last_mapped_permissions = Some(eff_permissions);
+                self.last_mapped_writeback = Some(eff_writeback);
+                self.last_mapped_shareability = Some(eff_shareability);
                 self.last_mapped_reserved = Some(req.reserved);
-                let rep = NativeAdrenoAbiBoMapReply { iova: req.iova };
+                let rep = NativeAdrenoAbiBoMapReply {
+                    iova: if auto_uncached_hit { req.iova | 1 } else { req.iova },
+                };
                 let b = as_bytes(&rep);
                 output[..b.len()].copy_from_slice(b);
                 Ok(b.len())

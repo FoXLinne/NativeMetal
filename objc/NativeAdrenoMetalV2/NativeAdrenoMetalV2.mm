@@ -433,7 +433,33 @@ static BOOL nm_v2_use_realtime_executors(void) {
         if (env[0] == '0') return NO;
     }
     const char *prog = getprogname();
-    return (prog && (strcmp(prog, "WindowServer") == 0 || strcmp(prog, "backboardd") == 0)) ? YES : NO;
+    return (prog && (strcmp(prog, "WindowServer") == 0 || strcmp(prog, "backboardd") == 0 || strcmp(prog, "SpringBoard") == 0)) ? YES : NO;
+}
+
+// Adreno 725 (a7xx_gen1, ubwc_unorm_snorm_int_compatible=false) forbids UNORM<->UINT/SINT/SNORM
+// UBWC reinterpret views, but linear<->sRGB views on BGRA8/RGBA8 and RGBA16F backdrop blur targets
+// in iOS UI compositors (backboardd/SpringBoard/WindowServer) are hardware UBWC-compatible.
+static inline BOOL nm_v2_a725_ubwc_view_safe_compositor(MTLPixelFormat pixelFormat) {
+    static BOOL sIsUiCompositor = NO;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        const char *prog = getprogname();
+        sIsUiCompositor = (prog != nullptr &&
+            (strcmp(prog, "WindowServer") == 0 ||
+             strcmp(prog, "backboardd") == 0 ||
+             strcmp(prog, "SpringBoard") == 0));
+    });
+    if (!sIsUiCompositor) return NO;
+    switch (pixelFormat) {
+        case MTLPixelFormatBGRA8Unorm:
+        case MTLPixelFormatBGRA8Unorm_sRGB:
+        case MTLPixelFormatRGBA8Unorm:
+        case MTLPixelFormatRGBA8Unorm_sRGB:
+        case MTLPixelFormatRGBA16Float:
+            return YES;
+        default:
+            return NO;
+    }
 }
 
 // Adreno 750 shares a single FIFO CP ring across WindowServer and background Metal compute apps
@@ -1419,7 +1445,10 @@ static inline BOOL nm_v2_compute_a740_pvtmem_layout(uint32_t rawBytes,
     const char *prog = getprogname();
     const bool isCompositor =
         (prog && (strcmp(prog, "WindowServer") == 0 || strcmp(prog, "backboardd") == 0));
-    (void)nm_v2_device_set_priority(_dev, isCompositor ? 0u : 2u, isCompositor ? 0u : 3u);
+    const bool isSpringBoard = (prog && strcmp(prog, "SpringBoard") == 0);
+    const uint32_t fgPrio = (isCompositor || isSpringBoard) ? 0u : 2u;
+    const uint32_t bgPrio = isCompositor ? 0u : (isSpringBoard ? 2u : 3u);
+    (void)nm_v2_device_set_priority(_dev, fgPrio, bgPrio);
     return self;
 }
 - (void)_deferIoSurfaceReleaseUntilDeviceClose:(IOSurfaceRef)surf {
@@ -2035,7 +2064,6 @@ static constexpr uint64_t kNMV2OwnedPoolMaxSingleBytes = 16ULL * 1024ULL * 1024U
 [[maybe_unused]] static constexpr uint64_t kNMV2OwnedPoolMaxTotalBytes = 128ULL * 1024ULL * 1024ULL;
 static constexpr size_t kNMV2OwnedPoolMaxCount = 512u;
 static constexpr size_t kNMV2OwnedPoolMaxPending = 128u;
-static constexpr uint64_t kNMV2OwnedPoolIdleTtlNs = 1500ULL * 1000ULL * 1000ULL;
 static inline BOOL nm_v2_is_window_server_proc(void) {
     static BOOL sIsWs = NO;
     static dispatch_once_t sOnce;
@@ -2045,22 +2073,44 @@ static inline BOOL nm_v2_is_window_server_proc(void) {
     });
     return sIsWs;
 }
+static inline BOOL nm_v2_is_ios_shell_proc(void) {
+    static BOOL sIsShell = NO;
+    static dispatch_once_t sOnce;
+    dispatch_once(&sOnce, ^{
+        const char *prog = getprogname();
+        sIsShell = (prog != nullptr && strcmp(prog, "SpringBoard") == 0);
+    });
+    return sIsShell;
+}
+static inline uint64_t nm_v2_owned_pool_idle_ttl_ns(void) {
+    return (nm_v2_is_window_server_proc() || nm_v2_is_ios_shell_proc())
+        ? (10000ULL * 1000ULL * 1000ULL)
+        : (1500ULL * 1000ULL * 1000ULL);
+}
 static inline uint64_t nm_v2_owned_pool_max_bytes(void) {
     return 64ULL * 1024ULL * 1024ULL;
 }
-// Dedicated bounded owned TEXTURE_2D BO reuse pool (R11: 32 MiB single-RT / 64 MiB total / 64 count
-// with 1.5s TTL so active Chrome/Minecraft staging and RT traffic stays warm without per-frame
-// BoAlloc/BoMap/BoUnmap churn while still draining cleanly to 0 MiB at idle and on PROC_LIMIT_WARN).
+// Dedicated bounded owned TEXTURE_2D BO reuse pool (R11: 32 MiB single-RT / 64 MiB total
+// with extended TTL for UI compositors so blur/RT traffic stays warm across gestures
+// without per-animation BoAlloc/BoMap/BoUnmap storms while still draining on PROC_LIMIT_WARN).
 static constexpr uint64_t kNMV2OwnedTexPoolMaxSingleBytes = 32ULL * 1024ULL * 1024ULL;
 static inline uint64_t nm_v2_owned_tex_pool_max_bytes(void) {
-    return 64ULL * 1024ULL * 1024ULL;
+    return (nm_v2_is_window_server_proc() || nm_v2_is_ios_shell_proc())
+        ? (96ULL * 1024ULL * 1024ULL)
+        : (64ULL * 1024ULL * 1024ULL);
 }
 static inline uint64_t nm_v2_owned_tex_pool_max_single_bytes(void) {
     const uint64_t maxPool = nm_v2_owned_tex_pool_max_bytes();
     return (kNMV2OwnedTexPoolMaxSingleBytes < maxPool) ? kNMV2OwnedTexPoolMaxSingleBytes : maxPool;
 }
-static constexpr size_t kNMV2OwnedTexPoolMaxCount = 64u;
-static constexpr uint64_t kNMV2OwnedTexPoolIdleTtlNs = 1500ULL * 1000ULL * 1000ULL;
+static inline size_t nm_v2_owned_tex_pool_max_count(void) {
+    return (nm_v2_is_window_server_proc() || nm_v2_is_ios_shell_proc()) ? 128u : 64u;
+}
+static inline uint64_t nm_v2_owned_tex_pool_idle_ttl_ns(void) {
+    return (nm_v2_is_window_server_proc() || nm_v2_is_ios_shell_proc())
+        ? (10000ULL * 1000ULL * 1000ULL)
+        : (1500ULL * 1000ULL * 1000ULL);
+}
 static constexpr uint64_t kNMV2VolatileIdleTtlNs = 500ULL * 1000ULL * 1000ULL;
 
 struct NMV2PooledOwnedBo {
@@ -2818,7 +2868,9 @@ static inline uint64_t nm_v2_desc_arena_chunk_bytes(void) {
     return nm_v2_is_window_server_proc() ? kNMV2DescArenaChunkBytesWs : kNMV2DescArenaChunkBytesClient;
 }
 static inline NSUInteger nm_v2_iosurface_idle_max_count(void) {
-    return nm_v2_is_window_server_proc() ? 128u : 32u;
+    if (nm_v2_is_window_server_proc()) return 128u;
+    if (nm_v2_is_ios_shell_proc()) return 96u;
+    return 32u;
 }
 // R9: With Adreno740 O(pages) phys_index_ preflight, coherent RO IOSurface imports are enabled by
 // default (zero map/submit/complete CPU cache maintenance); set NATIVE_METAL_IOSURFACE_ALLOW_RO=0
@@ -2828,19 +2880,22 @@ static inline BOOL nm_v2_iosurface_allow_ro_import(void) {
     return !(env && env[0] == '0');
 }
 static inline uint64_t nm_v2_iosurface_idle_max_bytes(void) {
-    return nm_v2_is_window_server_proc() ? (160ULL * 1024ULL * 1024ULL) : (16ULL * 1024ULL * 1024ULL);
+    if (nm_v2_is_window_server_proc()) return 160ULL * 1024ULL * 1024ULL;
+    if (nm_v2_is_ios_shell_proc()) return 96ULL * 1024ULL * 1024ULL;
+    return 16ULL * 1024ULL * 1024ULL;
 }
 static inline uint64_t nm_v2_iosurface_idle_ttl_ns(void) {
-    return nm_v2_is_window_server_proc()
-        ? (1500ULL * 1000ULL * 1000ULL)
+    return (nm_v2_is_window_server_proc() || nm_v2_is_ios_shell_proc())
+        ? (10000ULL * 1000ULL * 1000ULL)
         : (750ULL * 1000ULL * 1000ULL);
 }
 static inline uint64_t nm_v2_iosurface_evicting_headroom_bytes(void) {
-    return nm_v2_is_window_server_proc() ? (32ULL * 1024ULL * 1024ULL) : (16ULL * 1024ULL * 1024ULL);
+    return (nm_v2_is_window_server_proc() || nm_v2_is_ios_shell_proc())
+        ? (32ULL * 1024ULL * 1024ULL) : (16ULL * 1024ULL * 1024ULL);
 }
 static constexpr uint64_t kNMV2IoSurfaceIdleMaxSingleBytes = 64ULL * 1024ULL * 1024ULL;
 static inline NSUInteger nm_v2_pipeline_cache_max_entries(void) {
-    return nm_v2_is_window_server_proc() ? 256u : 128u;
+    return (nm_v2_is_window_server_proc() || nm_v2_is_ios_shell_proc()) ? 256u : 128u;
 }
 static inline BOOL nm_v2_iosurface_has_external_owner(IOSurfaceRef s) {
     return (s != nullptr) && (CFGetRetainCount(s) > 1 || IOSurfaceGetUseCount(s) > 0);
@@ -4947,8 +5002,10 @@ static inline bool nm_v2_disable_ss6_indirect_consts(void) {
                     toDestroy.push_back(item.res);
                     continue;
                 }
+                const size_t maxTexCnt = nm_v2_owned_tex_pool_max_count();
+                const uint64_t texTtlNs = nm_v2_owned_tex_pool_idle_ttl_ns();
                 while (!_idleOwnedTexBos.empty() &&
-                       (_idleOwnedTexBos.size() >= kNMV2OwnedTexPoolMaxCount ||
+                       (_idleOwnedTexBos.size() >= maxTexCnt ||
                         _idleOwnedTexBoBytes + item.allocBytes > nm_v2_owned_tex_pool_max_bytes())) {
                     const NMV2PooledOwnedBo victim = _idleOwnedTexBos.front();
                     _idleOwnedTexBos.pop_front();
@@ -4956,18 +5013,19 @@ static inline bool nm_v2_disable_ss6_indirect_consts(void) {
                         ? (_idleOwnedTexBoBytes - victim.allocBytes) : 0ULL;
                     toDestroy.push_back(victim.res);
                 }
-                if (_idleOwnedTexBos.size() < kNMV2OwnedTexPoolMaxCount &&
+                if (_idleOwnedTexBos.size() < maxTexCnt &&
                     _idleOwnedTexBoBytes + item.allocBytes <= nm_v2_owned_tex_pool_max_bytes()) {
                     _idleOwnedTexBos.push_back(item);
                     _idleOwnedTexBoBytes += item.allocBytes;
-                    scheduleTexDeadlineNs = (nowNs <= UINT64_MAX - kNMV2OwnedTexPoolIdleTtlNs)
-                        ? (nowNs + kNMV2OwnedTexPoolIdleTtlNs) : UINT64_MAX;
+                    scheduleTexDeadlineNs = (nowNs <= UINT64_MAX - texTtlNs)
+                        ? (nowNs + texTtlNs) : UINT64_MAX;
                 } else {
                     toDestroy.push_back(item.res);
                 }
                 continue;
             }
             const uint64_t maxBufBytes = nm_v2_owned_pool_max_bytes();
+            const uint64_t bufTtlNs = nm_v2_owned_pool_idle_ttl_ns();
             while (!_idleOwnedBos.empty() &&
                    (_idleOwnedBos.size() >= kNMV2OwnedPoolMaxCount ||
                     _idleOwnedBoBytes + item.allocBytes > maxBufBytes)) {
@@ -4981,8 +5039,8 @@ static inline bool nm_v2_disable_ss6_indirect_consts(void) {
                 _idleOwnedBoBytes + item.allocBytes <= maxBufBytes) {
                 _idleOwnedBos.push_back(item);
                 _idleOwnedBoBytes += item.allocBytes;
-                const uint64_t bufDeadline = (nowNs <= UINT64_MAX - kNMV2OwnedPoolIdleTtlNs)
-                    ? (nowNs + kNMV2OwnedPoolIdleTtlNs) : UINT64_MAX;
+                const uint64_t bufDeadline = (nowNs <= UINT64_MAX - bufTtlNs)
+                    ? (nowNs + bufTtlNs) : UINT64_MAX;
                 if (scheduleTexDeadlineNs == 0ULL || bufDeadline < scheduleTexDeadlineNs) {
                     scheduleTexDeadlineNs = bufDeadline;
                 }
@@ -5032,17 +5090,19 @@ static inline bool nm_v2_disable_ss6_indirect_consts(void) {
                 ? (nowNs + 500ULL * 1000ULL * 1000ULL) : UINT64_MAX;
             if (retryD < earliestDeadline) earliestDeadline = retryD;
         }
+        const uint64_t texTtlNs = nm_v2_owned_tex_pool_idle_ttl_ns();
+        const uint64_t bufTtlNs = nm_v2_owned_pool_idle_ttl_ns();
         for (auto it = _idleOwnedTexBos.begin(); it != _idleOwnedTexBos.end(); ) {
             const NMV2PooledOwnedBo &e = *it;
             if (e.epoch != _ownedBoPoolEpoch ||
-                (nowNs >= e.idleSinceNs && (nowNs - e.idleSinceNs) >= kNMV2OwnedTexPoolIdleTtlNs)) {
+                (nowNs >= e.idleSinceNs && (nowNs - e.idleSinceNs) >= texTtlNs)) {
                 _idleOwnedTexBoBytes = (_idleOwnedTexBoBytes >= e.allocBytes)
                     ? (_idleOwnedTexBoBytes - e.allocBytes) : 0ULL;
                 toDestroy.push_back(e.res);
                 it = _idleOwnedTexBos.erase(it);
             } else {
-                const uint64_t d = (e.idleSinceNs <= UINT64_MAX - kNMV2OwnedTexPoolIdleTtlNs)
-                    ? (e.idleSinceNs + kNMV2OwnedTexPoolIdleTtlNs) : UINT64_MAX;
+                const uint64_t d = (e.idleSinceNs <= UINT64_MAX - texTtlNs)
+                    ? (e.idleSinceNs + texTtlNs) : UINT64_MAX;
                 if (d < earliestDeadline) earliestDeadline = d;
                 ++it;
             }
@@ -5050,14 +5110,14 @@ static inline bool nm_v2_disable_ss6_indirect_consts(void) {
         for (auto it = _idleOwnedBos.begin(); it != _idleOwnedBos.end(); ) {
             const NMV2PooledOwnedBo &e = *it;
             if (e.epoch != _ownedBoPoolEpoch ||
-                (nowNs >= e.idleSinceNs && (nowNs - e.idleSinceNs) >= kNMV2OwnedPoolIdleTtlNs)) {
+                (nowNs >= e.idleSinceNs && (nowNs - e.idleSinceNs) >= bufTtlNs)) {
                 _idleOwnedBoBytes = (_idleOwnedBoBytes >= e.allocBytes)
                     ? (_idleOwnedBoBytes - e.allocBytes) : 0ULL;
                 toDestroy.push_back(e.res);
                 it = _idleOwnedBos.erase(it);
             } else {
-                const uint64_t d = (e.idleSinceNs <= UINT64_MAX - kNMV2OwnedPoolIdleTtlNs)
-                    ? (e.idleSinceNs + kNMV2OwnedPoolIdleTtlNs) : UINT64_MAX;
+                const uint64_t d = (e.idleSinceNs <= UINT64_MAX - bufTtlNs)
+                    ? (e.idleSinceNs + bufTtlNs) : UINT64_MAX;
                 if (d < earliestDeadline) earliestDeadline = d;
                 ++it;
             }
@@ -5152,7 +5212,7 @@ static inline bool nm_v2_disable_ss6_indirect_consts(void) {
             if (reusable != 0u) {
                 auto &pool = isTex ? _idleOwnedTexBos : _idleOwnedBos;
                 uint64_t &poolBytes = isTex ? _idleOwnedTexBoBytes : _idleOwnedBoBytes;
-                const size_t maxCnt = isTex ? kNMV2OwnedTexPoolMaxCount : kNMV2OwnedPoolMaxCount;
+                const size_t maxCnt = isTex ? nm_v2_owned_tex_pool_max_count() : kNMV2OwnedPoolMaxCount;
                 const uint64_t maxBytes = isTex ? nm_v2_owned_tex_pool_max_bytes() : nm_v2_owned_pool_max_bytes();
                 while (!pool.empty() &&
                        (pool.size() >= maxCnt ||
@@ -5167,7 +5227,7 @@ static inline bool nm_v2_disable_ss6_indirect_consts(void) {
                     pool.push_back(stamped);
                     poolBytes += stamped.allocBytes;
                     accepted = YES;
-                    const uint64_t ttlNs = isTex ? kNMV2OwnedTexPoolIdleTtlNs : kNMV2OwnedPoolIdleTtlNs;
+                    const uint64_t ttlNs = isTex ? nm_v2_owned_tex_pool_idle_ttl_ns() : nm_v2_owned_pool_idle_ttl_ns();
                     scheduleTexDeadlineNs = (nowNs <= UINT64_MAX - ttlNs)
                         ? (nowNs + ttlNs) : UINT64_MAX;
                 }
@@ -14414,11 +14474,12 @@ static inline uint16_t nm_v2_heap_color_layout_for_desc(MTLTextureDescriptor *de
     // v134/v134b/v135: Enable Adreno 750 UBWC 4.0 lossless bandwidth compression for MTLHeap
     // render targets (usage=0x5/0x7) AND compute-only storage textures (usage=0x3, guarded by
     // NATIVE_METAL_DISABLE_HEAP_CS_ONLY_UBWC=1). On iOS/A725 (ubwc_unorm_snorm_int_compatible=false),
-    // skip UBWC when MTLTextureUsagePixelFormatView is requested so reinterpret views use TILE6_3.
+    // allow UBWC for compositor linear<->sRGB/FP16 backdrop targets while skipping other view textures.
     const BOOL wantUbwc =
         !sDisableHeapUbwc &&
 #if TARGET_OS_IPHONE
-        ((usage & MTLTextureUsagePixelFormatView) == 0) &&
+        (((usage & MTLTextureUsagePixelFormatView) == 0) ||
+         nm_v2_a725_ubwc_view_safe_compositor(desc.pixelFormat)) &&
 #endif
         ((isRt && (!isStorage || !sDisableHeapStorageUbwc)) ||
          (!isRt && isStorage && !sDisableHeapCsOnlyUbwc));
@@ -22068,7 +22129,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
         }();
         const BOOL isGlQueue = (_queue->_isOpenGLQueue || _queue->_openGLModeEnabled);
         const BOOL shouldOffloadAsync =
-            _hasGpuCommands && !nm_v2_is_window_server_proc() &&
+            _hasGpuCommands && !nm_v2_is_window_server_proc() && !nm_v2_is_ios_shell_proc() &&
             ((isGlQueue && sGlAsyncCommit) ||
              (!isGlQueue && (_diagDispatchCount + _diagDrawCount) >= sInlineMaxOps));
         const BOOL preferInline = inlineCommitEnabled && !shouldOffloadAsync;
@@ -31615,11 +31676,13 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
     // - Color Private/Memoryless 1x 2D textures (width >= 16, mips == 1, layers == 1) use UBWC 4.0
     //   when format supports UBWC unless NATIVE_METAL_DISABLE_UBWC=1.
     // Adreno 725 (a7xx_gen1, 0x07030002) has ubwc_unorm_snorm_int_compatible=false:
-    // avoid UBWC on color textures that allow pixel-format reinterpret views.
+    // avoid UBWC on color textures with arbitrary pixel-format views, except compositor
+    // linear<->sRGB/FP16 render targets which are hardware UBWC-compatible.
     const BOOL a725UbwcViewUnsafe =
         (st->_devInfo.chip_id == NM_ADRENO725_CHIP_ID) &&
         !isDepthStencil &&
-        ((desc.usage & MTLTextureUsagePixelFormatView) != 0);
+        ((desc.usage & MTLTextureUsagePixelFormatView) != 0) &&
+        !nm_v2_a725_ubwc_view_safe_compositor(desc.pixelFormat);
     NmA740Ubwc4Layout ubwc{};
     const BOOL ubwcEligible =
         !sDisableUbwc &&
@@ -31650,15 +31713,8 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
                        sampleCount:(uint32_t)sampleCount
                            outInfo:&info
                           outEpoch:&poolEpoch]) {
-            // Zero backing pixels before resetting UBWC 4.0 flag plane to 0xFF so recycled
-            // textures start clean transparent black with zero ghosting trails.
-            if (info.cpu_ptr) {
-                const uint64_t zeroBytes = (info.size_bytes != 0ULL && info.size_bytes < ubwc.total_bo_bytes)
-                    ? info.size_bytes
-                    : ubwc.total_bo_bytes;
-                memset(info.cpu_ptr, 0, (size_t)zeroBytes);
-            }
-            // #910 invariant: Re-init UBWC 4.0 flag plane to 0xFF before reusing a pooled UBWC BO!
+            // #910 invariant: Re-init UBWC 4.0 flag plane to 0xFF and zero the pixel plane in one
+            // pass inside nm_v2_resource_reset_ubwc_flags() (avoiding a duplicate full-BO memset).
             if (nm_v2_resource_reset_ubwc_flags(st->_dev, info.token_id, info.token_generation,
                                                 info.token_kind, info.token_flags,
                                                 (uint32_t)desc.width, (uint32_t)desc.height, fmt,

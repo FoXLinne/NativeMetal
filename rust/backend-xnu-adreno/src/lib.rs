@@ -943,6 +943,11 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
             && Self::skip_wc_import_maint_enabled()
     }
 
+    pub fn import_auto_uncached_supported(&self) -> bool {
+        (self.params.flags & params_flags::IMPORT_AUTO_UNCACHED) != 0
+            && Self::skip_wc_import_maint_enabled()
+    }
+
     pub fn has_memory_pressure(&mut self) -> Result<bool, XnuAdrenoError> {
         let mut p = NativeAdrenoAbiParams::default();
         self.transport.call_tunnel(method::QUERY, &[], as_bytes_mut(&mut p))?;
@@ -3056,10 +3061,14 @@ impl<T: XnuAdrenoTransport> GpuBackendPrimitives for XnuAdrenoBackend<T> {
         } else {
             map_perm::READ | map_perm::WRITE
         };
+        let use_auto_uncached = is_imported && self.import_auto_uncached_supported();
         let probe_ro_uncached_first =
-            want_gpu_ro && self.import_uncached_probe_supported();
-        let probe_uncached_first =
-            is_imported && !want_gpu_ro && !want_rw_coherent_import && self.import_uncached_probe_supported();
+            !use_auto_uncached && want_gpu_ro && self.import_uncached_probe_supported();
+        let probe_uncached_first = !use_auto_uncached
+            && is_imported
+            && !want_gpu_ro
+            && !want_rw_coherent_import
+            && self.import_uncached_probe_supported();
         let mut map_req = NativeAdrenoAbiBoMap {
             handle,
             iova,
@@ -3074,7 +3083,9 @@ impl<T: XnuAdrenoTransport> GpuBackendPrimitives for XnuAdrenoBackend<T> {
             } else {
                 shareability
             },
-            reserved: if probe_ro_uncached_first || probe_uncached_first {
+            reserved: if use_auto_uncached {
+                map_flag::AUTO_UNCACHED
+            } else if probe_ro_uncached_first || probe_uncached_first {
                 map_flag::REQUIRE_UNCACHED
             } else {
                 0
@@ -3086,9 +3097,16 @@ impl<T: XnuAdrenoTransport> GpuBackendPrimitives for XnuAdrenoBackend<T> {
         let mut map_res = self
             .transport
             .call_tunnel(method::BO_MAP, as_bytes(&map_req), as_bytes_mut(&mut map_rep));
-        let mut effective_rw_coherent_import = want_rw_coherent_import && map_res.is_ok();
-        let mut effective_uncached_import =
-            (probe_ro_uncached_first || probe_uncached_first) && map_res.is_ok();
+        let auto_uncached_hit =
+            use_auto_uncached && map_res.is_ok() && (map_rep.iova & 1) != 0;
+        if auto_uncached_hit {
+            map_rep.iova &= !1u64;
+            mapped_permissions = map_perm::READ | map_perm::WRITE;
+        }
+        let mut effective_rw_coherent_import =
+            want_rw_coherent_import && map_res.is_ok() && !auto_uncached_hit;
+        let mut effective_uncached_import = auto_uncached_hit
+            || ((probe_ro_uncached_first || probe_uncached_first) && map_res.is_ok());
         if probe_ro_uncached_first && map_res.is_ok() {
             mapped_permissions = map_perm::READ | map_perm::WRITE;
         } else if probe_ro_uncached_first
@@ -3154,7 +3172,7 @@ impl<T: XnuAdrenoTransport> GpuBackendPrimitives for XnuAdrenoBackend<T> {
             effective_rw_coherent_import = false;
             map_req.writeback = 0;
             map_req.shareability = map_perm::SHARE_OUTER;
-            if self.import_uncached_probe_supported() {
+            if !use_auto_uncached && self.import_uncached_probe_supported() {
                 map_req.reserved = map_flag::REQUIRE_UNCACHED;
                 map_res = self
                     .transport
@@ -3196,7 +3214,7 @@ impl<T: XnuAdrenoTransport> GpuBackendPrimitives for XnuAdrenoBackend<T> {
             map_req.permissions = mapped_permissions;
             map_req.writeback = 0;
             map_req.shareability = map_perm::SHARE_OUTER;
-            if self.import_uncached_probe_supported() {
+            if !use_auto_uncached && self.import_uncached_probe_supported() {
                 map_req.reserved = map_flag::REQUIRE_UNCACHED;
                 map_res = self
                     .transport

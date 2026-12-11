@@ -2317,36 +2317,59 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                     plan.total_tiles >= 2u &&
                                     early_draw_count >= 4u &&
                                     early_draw_count <= 512u;
+                                // Adreno 725 has 2 MiB GMEM (6 tiles for 1080x2400/1125x2436 BGRA8) and only
+                                // 1 MiB SYSMEM Color CCU (vs 3 MiB GMEM / 1.5-3 MiB CCU on A740/A750). Keep
+                                // full-screen 6-12 tile UI/blur/EDR passes in 2 MiB GMEM instead of thrashing 1 MiB CCU
+                                // and eliminate GMEM<->SYSMEM CCU mode ping-pong across multi-pass backdrop blur chains.
+                                const bool is_a725_chip = (limits.chip_id == NM_ADRENO725_CHIP_ID);
+                                const uint32_t high_tile_limit = is_a725_chip ? 12u : 4u;
+                                if (is_a725_chip && all_persistent_tiled63 && plan.total_tiles <= high_tile_limit) {
+                                    all_persistent_tiled63 = false;
+                                }
                                 const bool multi_tile_heavy =
-                                    !has_scissor_cmd && (plan.total_tiles > 4u) &&
+                                    !has_scissor_cmd && (plan.total_tiles > high_tile_limit) &&
                                     any_persistent_color && !has_transient_att &&
                                     (early_draw_count >= 4u);
                                 // Goal 5 (#169 P2): heavy 3D chunk passes (e.g. Minecraft) use Clear+DontCare
                                 // backed depth with >=32 draws across >4 tiles; pre-VSC GMEM replays every draw
                                 // per tile, whereas SYSMEM + 3 MiB CCU + HW LRZ avoids N*tiles amplification.
                                 const bool heavy_3d_transient_ds =
-                                    !has_scissor_cmd && (plan.total_tiles > 4u) &&
+                                    !has_scissor_cmd && (plan.total_tiles > high_tile_limit) &&
                                     any_persistent_color && !has_transient_color &&
                                     has_transient_ds_backed && !has_memoryless_ds &&
                                     (early_draw_count >= 32u);
                                 // Upstream PR #64: early-demote multi-tile 3D depth passes (>=16 draws) and
                                 // multi-tile HDR float passes on A740 (when persistent, non-scissored, non-memoryless).
+                                // On A725 (1 MiB CCU, 2 MiB GMEM), keep <=12-tile HDR float passes in GMEM.
+                                const bool hdr_float_demote =
+                                    has_hdr_float_color && (!is_a725_chip || plan.total_tiles > high_tile_limit);
                                 const bool a740_hdr_or_heavy_depth =
                                     !is_a750_chip && !has_scissor_cmd && (plan.total_tiles > 1u) &&
                                     any_persistent_color && !has_transient_color && !has_memoryless_ds &&
                                     ((rp.has_depth_stencil && early_draw_count >= 16u) ||
-                                     has_hdr_float_color);
+                                     hdr_float_demote);
                                 // R6 pre-VSC A740 high-tile demotion: without HW VSC tile culling,
-                                // 1x non-FB-fetch passes over >4 tiles with persistent color and no
-                                // memoryless/transient color attachment run faster in SYSMEM + 3 MiB CCU
-                                // than replaying across 5..30+ GMEM tiles (closes R5 barrier-hoist gap).
+                                // 1x non-FB-fetch passes over >4 tiles (or >8 on 2 MiB GMEM A725) with
+                                // persistent color and no memoryless/transient color attachment run faster
+                                // in SYSMEM than replaying across many GMEM tiles.
                                 const bool a740_high_tile_color_early =
                                     (limits.chip_id == NM_ADRENO740_CHIP_ID ||
                                      limits.chip_id == NM_ADRENO725_CHIP_ID) &&
-                                    !has_scissor_cmd && (plan.total_tiles > 4u) &&
+                                    !has_scissor_cmd && (plan.total_tiles > high_tile_limit) &&
                                     (early_draw_count >= 1u) &&
                                     any_persistent_color && !has_transient_color &&
                                     !has_memoryless_ds;
+                                // Adreno 725 separable blur / downsample / color-matrix passes:
+                                // Multi-tile 1x color-only persistent passes with 1-2 draws pay N*WFI +
+                                // N*BLIT_EVENT_STORE in GMEM without saving DDR writes. Route directly to
+                                // SYSMEM so consecutive blur passes run back-to-back in 1 MiB CCU + 1 MiB LLCC.
+                                const bool a725_few_draw_filter_early =
+                                    is_a725_chip &&
+                                    !has_scissor_cmd &&
+                                    !rp.has_depth_stencil &&
+                                    (plan.total_tiles > 1u) &&
+                                    (early_draw_count >= 1u && early_draw_count <= 2u) &&
+                                    any_persistent_color && !has_transient_color;
                                 if ((is_a750_chip || sPreferSysmem1xA740) &&
                                     !keep_a750_vsc_transient &&
                                     (has_tiled_or_ubwc || plan.total_tiles > 1u)) {
@@ -2354,8 +2377,9 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                 } else if (!keep_a750_vsc_transient &&
                                            (all_persistent_tiled63 || multi_tile_heavy ||
                                             heavy_3d_transient_ds || a740_hdr_or_heavy_depth ||
-                                            a740_high_tile_color_early)) {
-                                    if (a740_high_tile_color_early &&
+                                            a740_high_tile_color_early ||
+                                            a725_few_draw_filter_early)) {
+                                    if ((a740_high_tile_color_early || a725_few_draw_filter_early) &&
                                         !(all_persistent_tiled63 || multi_tile_heavy ||
                                           heavy_3d_transient_ds || a740_hdr_or_heavy_depth)) {
                                         batch_a740_high_tile_demoted += 1ULL;
@@ -3371,16 +3395,19 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                         // culling (`nm04b`), high-tile (>4 tiles) multi-draw / multi-barrier FB-fetch
                         // passes replay every draw & WFI across every tile. Demote those high-tile
                         // passes to SYSMEM while keeping 1..4 tile passes (e.g. Obs5Bench) in GMEM.
+                        const bool is_a725_post_chip = (limits.chip_id == NM_ADRENO725_CHIP_ID);
+                        const uint32_t post_high_tile_limit = is_a725_post_chip ? 12u : 4u;
+                        const uint64_t fb_barrier_tile_limit = is_a725_post_chip ? 36ULL : 12ULL;
                         bool fb_fetch_pre_vsc_demote = false;
                         if (is_fb_fetch_pass) {
                             atomic_update_max(g_fb_guard_max_tiles, gmem_active_tiles);
                             atomic_update_max(g_fb_guard_max_draws, pass_draw_count);
                             atomic_update_max(g_fb_guard_max_barriers, fb_fetch_barrier_count);
                             if (!pre_vsc_fb_guard_disabled() &&
-                                gmem_active_tiles > 4u &&
+                                gmem_active_tiles > post_high_tile_limit &&
                                 (pass_draw_count >= 4u ||
                                  fb_fetch_barrier_count >= 2u ||
-                                 static_cast<uint64_t>(fb_fetch_barrier_count) * gmem_active_tiles > 12ULL)) {
+                                 static_cast<uint64_t>(fb_fetch_barrier_count) * gmem_active_tiles > fb_barrier_tile_limit)) {
                                 fb_fetch_pre_vsc_demote = true;
                             }
                         }
@@ -3475,11 +3502,12 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                 break;
                             }
                         }
+                        const uint32_t vsc_two_tile_min_draws = is_a725_post_chip ? 8u : 16u;
                         const bool vsc_tile_draw_fit =
                             !pass_has_indirect_draw &&
                             pass_draw_count <= 2048u &&
                             ((gmem_active_tiles >= 3u && pass_draw_count >= 4u) ||
-                             (gmem_active_tiles == 2u && pass_draw_count >= 16u));
+                             (gmem_active_tiles == 2u && pass_draw_count >= vsc_two_tile_min_draws));
                         const bool vsc_pipes_ok = vsc_bo_ready && gmem_budget.use_ib2 &&
                             !body_batch.words.empty() && !is_fb_fetch_pass &&
                             vsc_tile_draw_fit && plan_gmem_vsc_pipes(plan, vsc_plan);
@@ -3531,11 +3559,13 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                             (rp.sample_count ? rp.sample_count : 1u) == 1u &&
                             !is_fb_fetch_pass) {
                             bool any_att = false;
+                            bool post_any_load = false;
                             bool ok = true;
                             for (uint32_t k = 0; k < rp.color_count; ++k) {
                                 const auto &att = rp.colors[k];
                                 if (att.pixel_format == NM_FMT_NONE) continue;
                                 any_att = true;
+                                if (att.load_action == NM_LOAD_ACTION_LOAD) post_any_load = true;
                                 const bool has_io = (att.load_action == NM_LOAD_ACTION_LOAD) ||
                                                     (att.store_action == NM_STORE_ACTION_STORE);
                                 if ((att.layout != NM_LAYOUT_TILED_6_3 && att.layout != NM_LAYOUT_UBWC_4) ||
@@ -3547,11 +3577,13 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                             if (ok && rp.has_depth_stencil) {
                                 const auto &ds = rp.depth_stencil;
                                 any_att = true;
+                                if (ds.load_action == NM_LOAD_ACTION_LOAD) post_any_load = true;
                                 bool has_io = (ds.load_action == NM_LOAD_ACTION_LOAD) ||
                                               (ds.store_action == NM_STORE_ACTION_STORE);
                                 if (ds.flags & NM_ATT_FLAG_HAS_STENCIL_ACTIONS) {
                                     const uint32_t sl = (ds.flags >> NM_ATT_FLAG_STENCIL_LOAD_SHIFT) & 0x3u;
                                     const uint32_t ss = (ds.flags >> NM_ATT_FLAG_STENCIL_STORE_SHIFT) & 0x3u;
+                                    if (sl == NM_LOAD_ACTION_LOAD) post_any_load = true;
                                     if (sl == NM_LOAD_ACTION_LOAD || ss == NM_STORE_ACTION_STORE) has_io = true;
                                 }
                                 if ((ds.layout != NM_LAYOUT_TILED_6_3 && ds.layout != NM_LAYOUT_UBWC_4) ||
@@ -3564,8 +3596,14 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                 }
                             }
                             all_persistent_tiled63_1x = any_att && ok && (gmem_active_tiles > 1u);
-                            if (all_persistent_tiled63_1x && vsc_eligible_base &&
-                                vsc_gmem_tiled_1x_enabled() && pass_draw_count >= 4u) {
+                            if (is_a725_post_chip && all_persistent_tiled63_1x &&
+                                gmem_active_tiles <= post_high_tile_limit) {
+                                all_persistent_tiled63_1x = false;
+                                if (vsc_eligible_base && vsc_gmem_tiled_1x_enabled()) {
+                                    vsc_promoted_tiled63 = true;
+                                }
+                            } else if (all_persistent_tiled63_1x && vsc_eligible_base &&
+                                       vsc_gmem_tiled_1x_enabled() && pass_draw_count >= 4u) {
                                 all_persistent_tiled63_1x = false;
                                 vsc_promoted_tiled63 = true;
                             }
@@ -3612,7 +3650,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                         }
                         const bool post_heavy_3d_transient_ds =
                             !sPreferGmemTiled1x && (rp.sample_count ? rp.sample_count : 1u) == 1u &&
-                            !is_fb_fetch_pass && (gmem_active_tiles > 4u) &&
+                            !is_fb_fetch_pass && (gmem_active_tiles > post_high_tile_limit) &&
                             post_any_persistent_color && !post_has_transient_color &&
                             post_has_transient_ds_backed && !post_has_memoryless_ds &&
                             (pass_draw_count >= 32u);
@@ -3622,16 +3660,26 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                             !sPreferGmemTiled1x &&
                             (rp.sample_count ? rp.sample_count : 1u) == 1u &&
                             !is_fb_fetch_pass &&
-                            (gmem_active_tiles > 4u) &&
+                            (gmem_active_tiles > post_high_tile_limit) &&
                             (pass_draw_count >= 1u) &&
                             post_any_persistent_color &&
                             !post_has_transient_color &&
                             !post_has_memoryless_ds;
+                        const bool a725_few_draw_filter_post =
+                            is_a725_post_chip &&
+                            !sPreferGmemTiled1x &&
+                            (rp.sample_count ? rp.sample_count : 1u) == 1u &&
+                            !is_fb_fetch_pass &&
+                            !rp.has_depth_stencil &&
+                            (gmem_active_tiles > 1u) &&
+                            (pass_draw_count >= 1u && pass_draw_count <= 2u) &&
+                            post_any_persistent_color &&
+                            !post_has_transient_color;
                         const bool base_high_tile_demote =
                             all_persistent_tiled63_1x ||
                             (!sPreferGmemTiled1x && !vsc_eligible_base &&
                              (rp.sample_count ? rp.sample_count : 1u) == 1u &&
-                             !is_fb_fetch_pass && (gmem_active_tiles > 4u) &&
+                             !is_fb_fetch_pass && (gmem_active_tiles > post_high_tile_limit) &&
                              post_any_persistent_color && !post_has_transient_att &&
                              (pass_draw_count >= 4u)) ||
                             (!vsc_eligible_base && post_heavy_3d_transient_ds) ||
@@ -3640,7 +3688,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                              (gmem_active_tiles > sGmemMaxTilesNoVsc) &&
                              (pass_draw_count >= 16u));
                         const bool high_tile_pre_vsc_demote =
-                            base_high_tile_demote || a740_high_tile_color_demote;
+                            base_high_tile_demote || a740_high_tile_color_demote || a725_few_draw_filter_post;
                         bool use_hw_vsc = vsc_eligible_base && !high_tile_pre_vsc_demote &&
                                           !fb_fetch_pre_vsc_demote && !has_general_midpass_barrier &&
                                           !fb_fetch_gmem_unsupported;
@@ -3944,18 +3992,29 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                 }
                             }
 
-                            // Always emit full GMEM pass epilogue (CACHE_FLUSH7 + CCU clean/inv + WFI)
-                            // on BOTH A740 and A750 so UCHE/SSBO/image writes stay coherent across
-                            // pass boundaries even if the next pass demotes to SYSMEM or splits segments.
-                            st = emit_gmem_pass_epilogue(writer);
-                            if (st != NM_EMIT_OK) return st;
-                            if (gmem_has_oq) {
-                                st = emit_oq_epilogue(writer, limits.oq_scratch_va, cur_pass_oq.vis_buf_va,
-                                                      cur_pass_oq.vis_accumulate, cur_pass_oq.slots.data(),
-                                                      static_cast<uint32_t>(cur_pass_oq.slots.size()));
+                            // Keep CCU in GMEM mode across consecutive GMEM passes to eliminate
+                            // GMEM->SYSMEM->GMEM CCU mode ping-pong and 2 extra WFIs per pass.
+                            // ensure_sysmem_ccu_mode() flushes the full epilogue before any SYSMEM
+                            // pass, non-pass command, segment split, or batch exit.
+                            const bool chain_next_gmem =
+                                !gmem_has_oq && !gmem_hoisted_signal_fence && !run_hw_vsc &&
+                                (cur_end_ci + 1u < hdr.command_count) &&
+                                (commands[cur_end_ci + 1u].opcode == NM_CMD_BEGIN_PASS);
+                            if (chain_next_gmem) {
+                                st = emit_gmem_inter_pass_sync(writer);
                                 if (st != NM_EMIT_OK) return st;
+                                gmem_ccu_active = true;
+                            } else {
+                                st = emit_gmem_pass_epilogue(writer);
+                                if (st != NM_EMIT_OK) return st;
+                                if (gmem_has_oq) {
+                                    st = emit_oq_epilogue(writer, limits.oq_scratch_va, cur_pass_oq.vis_buf_va,
+                                                          cur_pass_oq.vis_accumulate, cur_pass_oq.slots.data(),
+                                                          static_cast<uint32_t>(cur_pass_oq.slots.size()));
+                                    if (st != NM_EMIT_OK) return st;
+                                }
+                                gmem_ccu_active = false;
                             }
-                            gmem_ccu_active = false;
                             if (gmem_hoisted_signal_fence) {
                                 st = writer.emit_a740_barrier(true, true, !gmem_ccu_active);
                                 if (st != NM_EMIT_OK) return st;

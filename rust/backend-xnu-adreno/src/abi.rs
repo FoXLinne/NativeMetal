@@ -64,6 +64,9 @@ pub mod params_flags {
     /// and returns `Ok` iff kernel pmap verified every page is `owner_uncached` (WC/non-cacheable), else
     /// `kIOReturnUnsupported` (`0xe00002c7`) without mapping.
     pub const IMPORT_UNCACHED_PROBE: u32 = 256;
+    /// `BO_MAP` accepts `reserved = map_flag::AUTO_UNCACHED`: if imported BO is kernel-verified
+    /// `ownerUncached`, maps RW non-coherent (`wb=0, sh=2`) and sets bit 0 of `reply.iova`; else maps normally.
+    pub const IMPORT_AUTO_UNCACHED: u32 = 512;
 }
 
 pub mod manifest_flags {
@@ -107,6 +110,8 @@ pub mod map_perm {
 pub mod map_flag {
     /// `NativeAdrenoAbiBoMap::reserved` flag requiring kernel-verified `ownerUncached` (WC/NC) RW import.
     pub const REQUIRE_UNCACHED: u32 = 1;
+    /// `NativeAdrenoAbiBoMap::reserved` flag requesting single-trap auto-uncached mapping (bit 0 of reply.iova = uncached).
+    pub const AUTO_UNCACHED: u32 = 2;
 }
 
 #[repr(C)]
