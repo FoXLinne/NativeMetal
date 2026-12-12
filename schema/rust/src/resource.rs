@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
 use core::mem::{align_of, offset_of, size_of};
 
 pub const ADRENO725_CHIP_ID: u32 = 0x0703_0002;
@@ -164,6 +165,16 @@ pub enum PixelFormat {
     Bc6hRgbUfloat = 151,
     Bc7RgbaUnorm = 152,
     Bc7RgbaUnormSrgb = 153,
+    EacR11Unorm = 170,
+    EacR11Snorm = 172,
+    EacRg11Unorm = 174,
+    EacRg11Snorm = 176,
+    EacRgba8 = 178,
+    EacRgba8Srgb = 179,
+    Etc2Rgb8 = 180,
+    Etc2Rgb8Srgb = 181,
+    Etc2Rgb8A1 = 182,
+    Etc2Rgb8A1Srgb = 183,
     Astc4x4Srgb = 186,
     Astc5x4Srgb = 187,
     Astc5x5Srgb = 188,
