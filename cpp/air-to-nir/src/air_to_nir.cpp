@@ -616,6 +616,7 @@ public:
             meta_.bindings.push_back(vb);
         }
 
+        prune_unwritten_device_buffer_access();
         out.status = NM_AIR_OK;
         out.nir = b_.shader;
         out.meta = std::move(meta_);
@@ -653,6 +654,20 @@ private:
     std::unordered_map<const nir_variable *, std::vector<uint64_t>> local_alloca_ptr_offsets_;
     std::unordered_set<const AirModule *> initialized_mods_;
     std::unordered_set<uint64_t> recorded_bindings_;
+    std::unordered_set<uint32_t> written_ssbo_slots_;
+    bool has_global_store_ = false;
+
+    void prune_unwritten_device_buffer_access() {
+        if (has_global_store_) return;
+        for (auto &b : meta_.bindings) {
+            if (b.kind == NM_AIR_BIND_BUFFER_DEVICE &&
+                (b.access & NM_AIR_ACCESS_WRITE) != 0u &&
+                written_ssbo_slots_.count(b.desc_slot) == 0u) {
+                b.access = (b.access & ~static_cast<uint32_t>(NM_AIR_ACCESS_WRITE)) |
+                           static_cast<uint32_t>(NM_AIR_ACCESS_READ);
+            }
+        }
+    }
 
     bool ptr_base_matches_result_ptr_type(const PointerRef &base, uint32_t res_ptr_tid) const {
         if (!cur_mod_ || res_ptr_tid >= cur_mod_->types.size()) return true;
@@ -3460,6 +3475,7 @@ private:
                 gidx.write_mask = 0x3u;
                 gidx.align_mul = std::max(4u, align);
                 gidx.align_offset = 0;
+                has_global_store_ = true;
                 _nir_build_store_global(&b_, pair, addr, gidx);
                 return true;
             }
@@ -3472,6 +3488,7 @@ private:
                 idx.write_mask = 0x3u;
                 idx.align_mul = std::max(4u, align);
                 idx.align_offset = 0;
+                written_ssbo_slots_.insert(ptr.desc_slot);
                 _nir_build_store_ssbo(&b_, pair, buf, off, idx);
                 return true;
             }
@@ -3573,6 +3590,7 @@ private:
             return true;
         }
         if (ptr.kind == PtrKind::GlobalAddr) {
+            has_global_store_ = true;
             nir_def *addr = effective_global_va(ptr);
             const uint32_t elem_bytes = std::max(1u, bs / 8u);
             if (nc <= 4u) {
@@ -3606,6 +3624,7 @@ private:
             idx.write_mask = wrmask;
             idx.align_mul = eff_align;
             idx.align_offset = 0;
+            written_ssbo_slots_.insert(ptr.desc_slot);
             _nir_build_store_ssbo(&b_, sv, buf, off, idx);
             return true;
         }
@@ -3981,6 +4000,7 @@ private:
             nir_def *addr = effective_global_va(ptr);
             struct _nir_global_atomic_indices gidx{};
             gidx.atomic_op = aop;
+            has_global_store_ = true;
             out_def = _nir_build_global_atomic(&b_, val->bit_size, addr, val, gidx);
             return true;
         }
@@ -3991,6 +4011,7 @@ private:
                                       : nir_imm_int(&b_, static_cast<int>(ptr.metal_index));
         struct _nir_ssbo_atomic_indices idx{};
         idx.atomic_op = aop;
+        written_ssbo_slots_.insert(ptr.desc_slot);
         out_def = _nir_build_ssbo_atomic(&b_, val->bit_size, buf, off, val, idx);
         return true;
     }
@@ -4047,6 +4068,7 @@ private:
             nir_def *addr = effective_global_va(ptr);
             struct _nir_global_atomic_swap_indices gidx{};
             gidx.atomic_op = nir_atomic_op_cmpxchg;
+            has_global_store_ = true;
             out_def = _nir_build_global_atomic_swap(&b_, cmp->bit_size, addr, cmp, nw, gidx);
             return true;
         }
@@ -4057,6 +4079,7 @@ private:
                                       : nir_imm_int(&b_, static_cast<int>(ptr.metal_index));
         struct _nir_ssbo_atomic_swap_indices idx{};
         idx.atomic_op = nir_atomic_op_cmpxchg;
+        written_ssbo_slots_.insert(ptr.desc_slot);
         out_def = _nir_build_ssbo_atomic_swap(&b_, cmp->bit_size, buf, off, cmp, nw, idx);
         return true;
     }
@@ -5130,6 +5153,20 @@ private:
                 if (tp.null_tex_cond) return tp.null_tex_cond;
                 if (tp.kind == PtrKind::Selected && tp.sel_cond && tp.sel_true && tp.sel_false) {
                     return nir_bcsel(&b_, tp.sel_cond, self(self, *tp.sel_true), self(self, *tp.sel_false));
+                }
+                if (opts_.bindless && tp.kind == PtrKind::Texture && !tp.is_null_tex &&
+                    tp.metal_index < 128u && tp.desc_slot == 32u + tp.metal_index) {
+                    meta_.uses_texture_presence = true;
+                    const uint32_t word_offset = (tp.metal_index / 32u) * sizeof(uint32_t);
+                    const uint32_t bit = 1u << (tp.metal_index % 32u);
+                    struct _nir_load_ubo_indices idx{};
+                    idx.align_mul = 4;
+                    idx.range_base = word_offset;
+                    idx.range = sizeof(uint32_t);
+                    nir_def *word = _nir_build_load_ubo(&b_, 1, 32,
+                        make_bindless_handle(stage_desc_set(), NM_AIR_TEXTURE_PRESENCE_UBO_SLOT),
+                        nir_imm_int(&b_, word_offset), idx);
+                    return nir_ieq_imm(&b_, nir_iand_imm(&b_, word, bit), 0);
                 }
                 return nir_imm_bool(&b_, tp.is_null_tex || tp.kind == PtrKind::Invalid || tp.kind == PtrKind::PredicatedOff);
             };
@@ -7879,6 +7916,7 @@ private:
             out.error_detail = err_;
             return out;
         }
+        prune_unwritten_device_buffer_access();
         out.status = NM_AIR_OK;
         out.nir = b_.shader;
         out.meta = std::move(meta_);

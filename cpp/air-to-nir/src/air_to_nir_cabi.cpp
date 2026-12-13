@@ -51,7 +51,7 @@ bool a740_preamble_consts_enabled() {
     return sEnabled;
 }
 
-constexpr const char *kRevisionPrefix = "air-to-nir-v35-a740noep-a750r3-up67";
+constexpr const char *kRevisionPrefix = "air-to-nir-v36-a725noep-ssbo-texpres-up67";
 constexpr const char *kRevisionMesaSuffix = "+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
 
 char *dup_string(const std::string &s, size_t *out_len = nullptr) {
@@ -255,10 +255,11 @@ NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compile
         ctx->dev_info.props.has_alias_rt = false;
     }
     if (chip_id == NM_AIR_CHIP_ADRENO_750 ||
-        (chip_id == NM_AIR_CHIP_ADRENO_740 && !a740_early_preamble_enabled())) {
-        // On Adreno 740 (a7xx_gen2) and 750 (a7xx_gen3), keep standard wave-0 preambles
-        // (`has_early_preamble = false`) because NativeMetal updates SP_GFX_BINDLESS_BASE across
-        // draws of the same PSO and HW-VSC culled draws trigger the A7xx early-preamble HW erratum.
+        ((chip_id == NM_AIR_CHIP_ADRENO_740 || chip_id == NM_AIR_CHIP_ADRENO_725) &&
+         !a740_early_preamble_enabled())) {
+        // On Adreno 725/740/750, keep standard wave-0 preambles (`has_early_preamble = false`)
+        // because NativeMetal updates SP_GFX_BINDLESS_BASE across draws of the same PSO and
+        // HW-VSC culled draws trigger the A7xx early-preamble HW erratum.
         ctx->dev_info.props.has_early_preamble = false;
     }
     ctx->dev_info_gfx = ctx->dev_info;
