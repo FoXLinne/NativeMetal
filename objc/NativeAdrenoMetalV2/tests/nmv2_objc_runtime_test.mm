@@ -3684,12 +3684,53 @@ static void test_r11_gl_drawable_vendor_and_spi_surface(id<MTLDevice> dev) {
         }
         ((void (*)(id, SEL, NSUInteger))objc_msgSend)(rce, sel_registerName("setCommandDataCorruptModeSPI:"), 0);
         ((void (*)(id, SEL, float))objc_msgSend)(rce, sel_registerName("setSampleCoverage:"), 1.0f);
+        ((void (*)(id, SEL, BOOL))objc_msgSend)(rce, sel_registerName("setDepthStencilWriteDisabled:"), YES);
         ((void (*)(id, SEL, BOOL))objc_msgSend)(rce, sel_registerName("setDepthStencilWriteDisabled:"), NO);
         ((void (*)(id, SEL, BOOL))objc_msgSend)(rce, sel_registerName("setViewportTransformEnabled:"), NO);
         ((void (*)(id, SEL, BOOL))objc_msgSend)(rce, sel_registerName("setViewportTransformEnabled:"), YES);
         ((void (*)(id, SEL, float))objc_msgSend)(rce, sel_registerName("setAlphaTestReferenceValue:"), 0.5f);
         assert(((NSUInteger (*)(id, SEL))objc_msgSend)(dev, sel_registerName("maxFramebufferStorageBits")) == 512);
         [rce endEncoding];
+
+        // Verify wrapped GLESIR functions receive unique, non-zero bitCodeHash at creation time
+        // so AppleMetalGLRenderer's GLRFunctionCache CFDictionary never collides or loses keys.
+        {
+            const uint8_t fakeGlirA[16] = {1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16};
+            const uint8_t fakeGlirB[16] = {16,15,14,13,12,11,10,9,8,7,6,5,4,3,2,1};
+            NSData *dA = [NSData dataWithBytes:fakeGlirA length:sizeof(fakeGlirA)];
+            NSData *dB = [NSData dataWithBytes:fakeGlirB length:sizeof(fakeGlirB)];
+            Class fakeCls = objc_lookUpClass("NMV2TestFakeAppleGlirFn");
+            if (!fakeCls) {
+                fakeCls = objc_allocateClassPair([NSObject class], "NMV2TestFakeAppleGlirFn", 0);
+                class_addIvar(fakeCls, "_bc", sizeof(id), log2(sizeof(id)), "@");
+                class_addMethod(fakeCls, sel_registerName("bitcodeData"),
+                                imp_implementationWithBlock(^id(id selfObj) {
+                                    return object_getIvar(selfObj, class_getInstanceVariable(object_getClass(selfObj), "_bc"));
+                                }), "@@:");
+                class_addMethod(fakeCls, sel_registerName("name"),
+                                imp_implementationWithBlock(^id(id selfObj) { (void)selfObj; return @"#main"; }), "@@:");
+                class_addMethod(fakeCls, sel_registerName("bitcodeType"),
+                                imp_implementationWithBlock(^uint8_t(id selfObj) { (void)selfObj; return 3u; }), "C@:");
+                objc_registerClassPair(fakeCls);
+            }
+            id fakeA = [[fakeCls alloc] init];
+            id fakeB = [[fakeCls alloc] init];
+            object_setIvar(fakeA, class_getInstanceVariable(fakeCls, "_bc"), dA);
+            object_setIvar(fakeB, class_getInstanceVariable(fakeCls, "_bc"), dB);
+            SEL wrapSel = sel_registerName("_nmV2WrapAppleFunction:functionType:sourceName:");
+            id fnA = ((id (*)(id, SEL, id, MTLFunctionType, const char *))objc_msgSend)(
+                dev, wrapSel, fakeA, MTLFunctionTypeVertex, "testGLESIR");
+            id fnB = ((id (*)(id, SEL, id, MTLFunctionType, const char *))objc_msgSend)(
+                dev, wrapSel, fakeB, MTLFunctionTypeVertex, "testGLESIR");
+            assert(fnA != nil && fnB != nil);
+            const uint8_t *hA = ((const uint8_t *(*)(id, SEL))objc_msgSend)(fnA, sel_registerName("bitCodeHash"));
+            const uint8_t *hB = ((const uint8_t *(*)(id, SEL))objc_msgSend)(fnB, sel_registerName("bitCodeHash"));
+            assert(hA != nullptr && hB != nullptr);
+            uint8_t orA = 0u, orB = 0u;
+            for (int hi = 0; hi < 32; ++hi) { orA |= hA[hi]; orB |= hB[hi]; }
+            assert(orA != 0u && orB != 0u);
+            assert(memcmp(hA, hB, 32) != 0);
+        }
 
         id<MTLBlitCommandEncoder> bce = [cb blitCommandEncoder];
         assert(bce != nil);
@@ -4379,9 +4420,9 @@ static void test_r14_batched_indexed_draws_did_modify_and_async_gl_flush(id<MTLD
             [rset commit];
             id<MTLCommandBuffer> cbRs = [q commandBuffer];
             [cbRs useResidencySet:rset];
+            [cbRs commit];
             get_ivar_bytes(rsRoot, "_everGpuWritten", &rsEverWritten, sizeof(rsEverWritten));
             assert(rsEverWritten == true);
-            [cbRs commit];
             [cbRs waitUntilCompleted];
             assert([cbRs status] == MTLCommandBufferStatusCompleted);
         }
