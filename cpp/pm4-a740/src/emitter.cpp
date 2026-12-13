@@ -1089,8 +1089,12 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
         return e && e[0] != '\0' && e[0] != '0';
     }();
     static std::atomic<uint32_t> g_lrz_miss_log_cnt{0};
+    // Both A740 (gen2) and A725 (gen1) have has_coherent_ubwc_flag_caches = true
+    // (no A750 ubwc_coherency_quirk), allowing UCHE-coherent transitions into direct compute.
     const bool a740_ubwc_uche_ok =
-        (limits.chip_id == NM_ADRENO740_CHIP_ID) && !sDisableUbwcUcheCoherent;
+        (limits.chip_id == NM_ADRENO740_CHIP_ID ||
+         limits.chip_id == NM_ADRENO725_CHIP_ID) &&
+        !sDisableUbwcUcheCoherent;
     auto cs_cmd_touches_ubwc = [&](uint32_t idx) -> bool {
         const auto rspan = relocs_by_cmd[idx];
         for (const auto &rel : rspan) {
@@ -3165,7 +3169,9 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                     return e && e[0] != '\0' && e[0] != '0';
                                 }();
                                 const bool a740_zero_draw_linear_multi_tile =
-                                    limits.chip_id == NM_ADRENO740_CHIP_ID && !sDisableZeroDrawSysmem &&
+                                    (limits.chip_id == NM_ADRENO740_CHIP_ID ||
+                                     limits.chip_id == NM_ADRENO725_CHIP_ID) &&
+                                    !sDisableZeroDrawSysmem &&
                                     early_draw_count == 0u && plan.total_tiles > 1u &&
                                     has_stored_linear_color;
                                 // Pre-VSC A740 1..4-tile 3D/HDR/MRT/0-draw SYSMEM routing:
@@ -5721,7 +5727,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                 cs.half_regs = static_cast<uint32_t>(cmd.inline_args[3]);
                 cs.branchstack = static_cast<uint32_t>(cmd.inline_args[4]);
                 if (cs.constlen_vec4s > 512u || cs.full_regs > 63u ||
-                    cs.half_regs > 63u || cs.branchstack > 63u) {
+                    cs.half_regs > 63u || cs.branchstack > 64u) {
                     return NM_EMIT_ERR_INVALID_ARGUMENT;
                 }
                 cs.shader_token = shader_desc.token;
