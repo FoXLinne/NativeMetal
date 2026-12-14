@@ -2830,6 +2830,7 @@ struct NMV2CmdPhysAccess {
 - (void)_freeTier2TexSlot:(uint32_t)slot;
 - (uint32_t)_allocTier2SmpSlotWithDwords:(const uint32_t[16])dwords;
 - (void)_freeTier2SmpSlot:(uint32_t)slot;
+- (BOOL)_prepareTier2ForShader:(NSData *)code constantOffset:(uint32_t)offsetBytes error:(NSError **)error;
 - (BOOL)_getTier2HeapTokensTex:(NmV2ResourceInfo *)outTex smp:(NmV2ResourceInfo *)outSmp;
 - (NMV2TransientBO *)_popTransientBOForKind:(uint16_t)kind alignedBytes:(uint64_t)alignedBytes;
 - (void)_recycleTransientBO:(NMV2TransientBO *)bo;
@@ -8264,6 +8265,8 @@ nmv2_ios_root_unlocked:
         dispatch_async(_completionQueue, block);
     }
 }
+// A shader may sample a null indirect texture before the first GPU resource ID
+// is requested. Slot zero must then point into a real, zero-filled heap.
 - (BOOL)_ensureTier2HeapsLocked {
     static constexpr uint32_t kTier2MaxTexSlots = 65536u;
     static constexpr uint32_t kTier2MaxSmpSlots = 4096u;
@@ -8393,6 +8396,29 @@ nmv2_ios_root_unlocked:
         }
     }
 }
+- (BOOL)_prepareTier2ForShader:(NSData *)code constantOffset:(uint32_t)offsetBytes error:(NSError **)error {
+    if (_tier2HeapsReady.load(std::memory_order_acquire)) return YES;
+    // Cached AIR reflection omits indirect texture handles. Decode the A7xx
+    // CAT5 descriptor mode and split BASE field once at pipeline creation.
+    const uint8_t *bytes = (const uint8_t *)code.bytes;
+    const NSUInteger size = offsetBytes ? MIN(code.length, (NSUInteger)offsetBytes) : code.length;
+    for (NSUInteger offset = 0; offset + 8 <= size; offset += 8) {
+        uint64_t instr;
+        memcpy(&instr, bytes + offset, sizeof(instr));
+        if ((instr >> 61) != 5u || !(instr & (1ULL << 51))) continue;
+        const uint32_t mode = (instr >> 29) & 7u;
+        if (mode == 0u || mode == 4u) continue; // Non-bindless S2EN.
+        const uint32_t base = (((instr >> 19) & 3u) << 1) | ((instr >> 47) & 1u);
+        if (base != 2u && base != 3u) continue;
+        NMV2_LOCK_RAW(_tier2HeapLock) {
+            if ([self _ensureTier2HeapsLocked]) return YES;
+        }
+        if (error) *error = nm_make_error(NM_V2_ERR_BACKEND, @"Tier 2 descriptor heap allocation failed");
+        return NO;
+    }
+    return YES;
+}
+
 - (BOOL)_getTier2HeapTokensTex:(NmV2ResourceInfo *)outTex smp:(NmV2ResourceInfo *)outSmp {
     if (!_tier2HeapsReady.load(std::memory_order_acquire)) {
         return NO;
@@ -28123,10 +28149,18 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
         NMV2DeviceState *devSt = _cmdBuf->_deviceState ? _cmdBuf->_deviceState : nm_v2_state(_cmdBuf->_device);
         NmV2ResourceInfo t2Tex{}, t2Smp{};
         if (devSt && [devSt _getTier2HeapTokensTex:&t2Tex smp:&t2Smp]) {
-            (void)nm_v2_batch_set_compute_bindless(_cmdBuf->_batch, 2u, t2Tex.token_id,
-                                                   t2Tex.token_generation, t2Tex.token_kind, t2Tex.token_flags);
-            (void)nm_v2_batch_set_compute_bindless(_cmdBuf->_batch, 3u, t2Smp.token_id,
-                                                   t2Smp.token_generation, t2Smp.token_kind, t2Smp.token_flags);
+            int32_t rc = nm_v2_batch_set_compute_bindless(_cmdBuf->_batch, 2u, t2Tex.token_id,
+                t2Tex.token_generation, t2Tex.token_kind, t2Tex.token_flags);
+            if (rc == NM_V2_OK) {
+                rc = nm_v2_batch_set_compute_bindless(_cmdBuf->_batch, 3u, t2Smp.token_id,
+                    t2Smp.token_generation, t2Smp.token_kind, t2Smp.token_flags);
+            }
+            if (rc != NM_V2_OK) {
+                NMV2_LOCK(_cmdBuf) {
+                    _cmdBuf->_error = nm_make_error(rc, @"compute Tier 2 descriptor binding failed");
+                }
+                return;
+            }
             _tier2HeapsBound = YES;
         }
     }
@@ -30191,10 +30225,16 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
         NMV2DeviceState *devSt = nm_v2_state(_cmdBuf->_device);
         NmV2ResourceInfo t2Tex{}, t2Smp{};
         if (devSt && [devSt _getTier2HeapTokensTex:&t2Tex smp:&t2Smp]) {
-            (void)nm_v2_batch_set_graphics_bindless(_cmdBuf->_batch, 2u, t2Tex.token_id,
-                                                    t2Tex.token_generation, t2Tex.token_kind, t2Tex.token_flags);
-            (void)nm_v2_batch_set_graphics_bindless(_cmdBuf->_batch, 3u, t2Smp.token_id,
-                                                    t2Smp.token_generation, t2Smp.token_kind, t2Smp.token_flags);
+            int32_t rc = nm_v2_batch_set_graphics_bindless(_cmdBuf->_batch, 2u, t2Tex.token_id,
+                t2Tex.token_generation, t2Tex.token_kind, t2Tex.token_flags);
+            if (rc == NM_V2_OK) {
+                rc = nm_v2_batch_set_graphics_bindless(_cmdBuf->_batch, 3u, t2Smp.token_id,
+                    t2Smp.token_generation, t2Smp.token_kind, t2Smp.token_flags);
+            }
+            if (rc != NM_V2_OK) {
+                [self _recordError:rc message:@"graphics Tier 2 descriptor binding failed"];
+                return NO;
+            }
             _tier2HeapsBound = YES;
             tier2JustBound = YES;
         }
@@ -36943,6 +36983,8 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
         return nil;
     }
 
+    if (![st _prepareTier2ForShader:fn->_ir3Bytecode constantOffset:fn->_constantDataOffset error:error]) return nil;
+
     // 10-dimensional PipelineCacheKey (Contract 7 rejects unresolved linked functions).
     uint8_t layoutHash[32]{};
     {
@@ -37409,6 +37451,9 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
         }
         return nil;
     }
+
+    if (![st _prepareTier2ForShader:vsFn->_ir3Bytecode constantOffset:vsFn->_constantDataOffset error:error] ||
+        ![st _prepareTier2ForShader:fsFn->_ir3Bytecode constantOffset:fsFn->_constantDataOffset error:error]) return nil;
 
     // Parse optional MTLVertexDescriptor before allocating shader BOs so errors fail cleanly.
     uint32_t bindingSlotMap[kNMV2MaxVertexBindings]{};

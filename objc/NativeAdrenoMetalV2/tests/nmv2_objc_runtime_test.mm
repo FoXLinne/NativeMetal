@@ -1157,6 +1157,47 @@ static id<MTLRenderPipelineState> make_reflected_pipeline(id<MTLDevice> dev, id<
     return p;
 }
 
+// A cached shader can read descriptor zero before the app requests a GPU resource ID.
+// Exercise the real pipeline and encoder, including a pipeline switch in the same pass.
+static void test_tier2_indirect_texture_before_resource_id() {
+    id<MTLDevice> dev = nm_v2_create_host_test_device();
+    id<MTLFunction> vs = make_synthetic_ir3_function(dev, @"direct_vs", MTLFunctionTypeVertex);
+    auto pipeline = [&](NSString *name, uint64_t sample) {
+        id<MTLFunction> fs = make_synthetic_ir3_function(dev, name, MTLFunctionTypeFragment);
+        uint64_t code[16] = {sample, 0x0300000000000000ULL};
+        Ivar iv = class_getInstanceVariable(object_getClass(fs), "_ir3Bytecode");
+        assert(iv);
+        object_setIvar(fs, iv, [NSData dataWithBytes:code length:sizeof(code)]);
+        return make_reflected_pipeline(dev, vs, fs);
+    };
+    MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+    rp.colorAttachments[0].texture = make_private_rgba8_64(dev);
+    rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+    rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+    id<MTLCommandQueue> queue = [dev newCommandQueue];
+    id<MTLCommandBuffer> cb = [queue commandBuffer];
+    id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
+    auto draw = [&](id<MTLRenderPipelineState> state) {
+        [enc setRenderPipelineState:state];
+        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        Ivar iv = class_getInstanceVariable(object_getClass(enc), "_tier2HeapsBound");
+        assert(iv);
+        BOOL bound = NO;
+        memcpy(&bound, (const uint8_t *)(__bridge const void *)enc + ivar_getOffset(iv), sizeof(bound));
+        return bound;
+    };
+    // CAT5 sam.3d.s2en.nonuniform with the sampler base in a1.x.
+    constexpr uint64_t sample = 0xa0c9071874080003ULL;
+    assert(!draw(pipeline(@"direct_fs", (sample & ~(1ULL << 19)) | (1ULL << 47))));
+    assert(!draw(pipeline(@"legacy_fs", sample & ~(7ULL << 29))));
+    assert(draw(pipeline(@"indirect_fs", sample)));
+    [enc endEncoding];
+    [cb commit];
+    [cb waitUntilCompleted];
+    assert(cb.status == MTLCommandBufferStatusCompleted && cb.error == nil);
+    printf("PASS: indirect texture heaps bound before the first resource ID\n");
+}
+
 // Adreno 740 has no bounds register for SP_*_BINDLESS_BASE: a shader that reads a descriptor slot
 // nothing is bound to (an optional sampler, a texture the app leaves nil) reads whatever lies at that
 // offset. The graphics slice must cover every slot the shader's reflection names, so such a read hits
@@ -5419,6 +5460,7 @@ int main() {
         NMV2_RUN_TEST(test_preloaded_and_compile_option_libraries_link, dev);
         NMV2_RUN_TEST(test_library_specialized_function_cache, dev);
         NMV2_RUN_TEST(test_shared_texture_handle_roundtrip, dev);
+        NMV2_RUN_TEST(test_tier2_indirect_texture_before_resource_id);
         NMV2_RUN_TEST(test_bindless_slice_covers_reflected_slots, dev);
         NMV2_RUN_TEST(test_pipeline_reflection_reported, dev);
         NMV2_RUN_TEST(test_imagefilter_compute_pipeline_links_through_driver_library, dev);
