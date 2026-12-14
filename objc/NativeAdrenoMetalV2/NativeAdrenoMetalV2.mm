@@ -34838,6 +34838,11 @@ static NSData *nm_v2_mmap_read_file(const char *path) {
         if (error) *error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"metallib URL is nil");
         return nil;
     }
+    // MetalFX passes a bundle's absolute path through +URLWithString:.
+    // NSData needs a file URL for this form of local resource.
+    if (!url.scheme && !url.host && !url.baseURL && [url.path hasPrefix:@"/"]) {
+        url = [NSURL fileURLWithPath:url.path isDirectory:NO];
+    }
     NSData *data = [NSData dataWithContentsOfURL:url options:NSDataReadingMappedIfSafe error:error];
     if (!data && url.isFileURL && url.path.length > 0) {
         data = nm_v2_mmap_read_file(url.path.UTF8String);

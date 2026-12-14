@@ -32,6 +32,9 @@
 #include "pm4_a740/descriptors_a740.h"
 #include "pm4_a740/mesa_a740_regs.hpp"
 #include "../../../cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h"
+#if !defined(NM_V2_NO_AIR_COMPILER)
+#include "../../../cpp/air-to-nir/tests/cleanroom_sibling_mtlb_fixture.hpp"
+#endif
 
 #include <cassert>
 #include <cmath>
@@ -1533,6 +1536,26 @@ static void test_imagefilter_library_spi_fails_cleanly(id<MTLDevice> dev) {
 }
 
 #if !defined(NM_V2_NO_AIR_COMPILER)
+static void test_library_absolute_path_url(id<MTLDevice> dev) {
+    using namespace nm_test_fixture;
+    const auto bytes = build_synthetic_mtlb({{"scale", 2, kBcSiblingV1, sizeof(kBcSiblingV1)}});
+    NSString *name = [NSUUID.UUID.UUIDString stringByAppendingString:@" test.metallib"];
+    NSURL *file = [NSURL fileURLWithPath:[NSTemporaryDirectory() stringByAppendingPathComponent:name]];
+    NSURL *path = [NSURL URLWithString:[file.path stringByAddingPercentEncodingWithAllowedCharacters:
+                                                   NSCharacterSet.URLPathAllowedCharacterSet]];
+    assert(!path.scheme && [path.path isEqualToString:file.path]);
+    assert([[NSData dataWithBytes:bytes.data() length:bytes.size()] writeToURL:file atomically:YES]);
+    for (NSURL *url in @[path, file]) {
+        NSError *error = nil;
+        id<MTLLibrary> lib = [dev newLibraryWithURL:url error:&error];
+        assert(lib && !error);
+        id<MTLFunction> fn = [lib newFunctionWithName:@"scale"];
+        assert(fn && fn.functionType == MTLFunctionTypeKernel);
+    }
+    assert([NSFileManager.defaultManager removeItemAtURL:file error:nil]);
+    printf("PASS: metallib lookup accepts absolute paths and file URLs\n");
+}
+
 // Request 5 end to end (needs the air-to-nir build and the host's MTLCompiler service): two stitchable functions
 // compiled from source are linked into ciKernelMain, as CoreImage's legacy filter graphs are.
 static void test_imagefilter_request5_links_ci_kernel_main(id<MTLDevice> dev) {
@@ -5401,6 +5424,7 @@ int main() {
         NMV2_RUN_TEST(test_imagefilter_compute_pipeline_links_through_driver_library, dev);
         NMV2_RUN_TEST(test_imagefilter_library_spi_fails_cleanly, dev);
 #if !defined(NM_V2_NO_AIR_COMPILER)
+        NMV2_RUN_TEST(test_library_absolute_path_url, dev);
         NMV2_RUN_TEST(test_imagefilter_request5_links_ci_kernel_main, dev);
 #endif
         NMV2_RUN_TEST(test_direct_lease_scan_with_unrelated_host_imports, dev);
