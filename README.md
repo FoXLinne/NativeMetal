@@ -1,4 +1,16 @@
-# NativeMetal
+# NativeMetal for marble
+
+The `port/marble-a725-ios18` branch targets the Redmi Note 12 Turbo and POCO F5 with SM7475, Adreno 725 and iOS 18.7.11 (22H384). The [marble device repository](https://github.com/FoXLinne/UniXNU_marble/tree/port/ios18.7.11-marble) builds the kernel, Mesa compiler libraries and signed runtime bundle.
+
+## Build for marble
+
+Check out this branch at `work/upstream/NativeMetal` beside `work/UniXNU-marble`. Follow the [device build guide](https://github.com/FoXLinne/UniXNU_marble/blob/port/ios18.7.11-marble/docs/BUILDING.md) for system inputs, Rust 1.98.0 and the iPhoneOS cross build. Run `./marble build NAME` in the device repository for an eight-core Apple USB package.
+
+The tested `apple-usb-v1` pair uses device commit `44bec945` and NativeMetal `e907ca7`. The frontend handles absolute metallib paths without a URL scheme and initializes indirect texture heaps before the first resource ID. The runtime links the AIR, NIR, IR3 and PM4 paths. The device repository checks the final dynamic library list.
+
+The macOS host test `python3 tools/run_objc_tests.py` currently reaches a known `yShadow` assertion in `test_iosurface_active_ro_then_rw_shadow_fallback`. See the [device verification notes](https://github.com/FoXLinne/UniXNU_marble/blob/port/ios18.7.11-marble/docs/BRINGUP.md) for the package comparison.
+
+## Upstream sheng target
 
 Standalone native **Metal → Adreno 740** GPU driver for Xiaomi Pad 6S Pro (`sheng`, Qualcomm SM8550, Adreno 740 `chip_id = 0x43050a01`, `3048×2032 @ 120 Hz`) running macOS on UniXNU — with **zero** `metal2vulkan`, Vulkan/Turnip runtime, or `libLLVM` dependency.
 
