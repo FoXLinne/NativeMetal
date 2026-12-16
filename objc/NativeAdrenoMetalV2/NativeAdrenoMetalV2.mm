@@ -44881,6 +44881,10 @@ static Class nm_v2_metal_device_class(void) {
     return deviceCls;
 }
 
+#ifdef NM_V2_DISPLAY_HANDOFF
+extern "C" void nm_v2_start_display_handoff(io_service_t port, id<MTLDevice> device);
+#endif
+
 @implementation NativeAdrenoMetalDevice
 
 - (instancetype)initWithAcceleratorPort:(io_service_t)port {
@@ -44915,6 +44919,9 @@ static Class nm_v2_metal_device_class(void) {
     objc_setAssociatedObject(deviceObj, &kNMV2DeviceStateKey, state,
                              OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     nm_v2_fill_base_limits(deviceObj);
+#ifdef NM_V2_DISPLAY_HANDOFF
+    nm_v2_start_display_handoff(port, deviceObj);
+#endif
     return (NativeAdrenoMetalDevice *)deviceObj;
 }
 @end
