@@ -685,6 +685,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
         }
         let mut params = NativeAdrenoAbiParams::default();
         transport.call_tunnel(method::QUERY, &[], as_bytes_mut(&mut params))?;
+        params.flags = compatible_flags(params.flags, TASK_MAP_ABI);
         if params.abi_version != NATIVE_ADRENO_ABI_VERSION {
             return Err(XnuAdrenoError::AbiMismatch("expected NativeAdrenoAbiVersion == 2"));
         }
@@ -784,7 +785,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
             manifest_flex_submit_count: 0,
             manifest_flex_supported: true,
             manifest_seq: 0,
-            scoped_submit_supported: true,
+            scoped_submit_supported: !TASK_MAP_ABI,
             status_page,
             cached_fault_epoch,
             cached_suspends,
@@ -1101,6 +1102,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
     pub fn has_memory_pressure(&mut self) -> Result<bool, XnuAdrenoError> {
         let mut p = NativeAdrenoAbiParams::default();
         self.transport.call_tunnel(method::QUERY, &[], as_bytes_mut(&mut p))?;
+        p.flags = compatible_flags(p.flags, TASK_MAP_ABI);
         self.params = p;
         let pressure = (p.flags & params_flags::MEMORY_PRESSURE) != 0;
         if pressure {
@@ -7070,3 +7072,23 @@ mod tests {
     }
 }
 
+
+
+// The task-map variant of ABI v2 uses bit 3 for task mappings and methods
+// 19..21 for map/unmap/sync. It accepts only the original 128-buffer submit.
+const TASK_MAP_ABI: bool = cfg!(all(feature = "task-map-abi", target_os = "ios"));
+
+fn compatible_flags(flags: u32, task_map: bool) -> u32 {
+    if task_map {
+        flags & (params_flags::HOST_IMPORT | params_flags::OWNED_COHERENT | params_flags::MEMORY_PRESSURE)
+    } else {
+        flags
+    }
+}
+
+#[test]
+fn task_map_does_not_advertise_manifest_submission() {
+    assert_eq!(compatible_flags(8, true), 0);
+    assert_eq!(compatible_flags(u32::MAX, true), 7);
+    assert_eq!(compatible_flags(0x3ff, false), 0x3ff);
+}
