@@ -19895,11 +19895,12 @@ static void nm_v2_parse_airr_function_reflection(NSData *metallib, NSString *fun
                 NSString *pname = fieldOff(nodes[pidx].sub, 1, nf) ? rdStr(nf) : @"";
                 id mtype = (fieldOff(nodes[pidx].sub, 0, tf) && rdU32(tf, tidx)) ? makeMtlType(tidx) : nil;
                 if (!mtype) mtype = [[typeCls alloc] initWithDataType:MTLDataTypeNone];
-                // CoreImage CIKernelReflection::reflect checks arg.type == 28 (or 18) for non-struct
-                // value parameters (float/float2/float4/etc.) and drops type == 0 (MTLBindingTypeBuffer),
-                // causing CIKernelReflection::consolidate to overflow when consolidating multi-param CIKernels.
-                const NSUInteger btype = [mtype isKindOfClass:structCls] ? 0u : 28u;
-                id binding = [[bindCls alloc] initWithName:pname ?: @"" type:btype access:0 index:i active:YES arrayLength:1 typeDescription:mtype];
+                // AIRR function arguments are positional values, not pipeline resources.
+                // Match Metal's value and struct binding types so Core Image includes
+                // its implicit coreimage::Destination parameter in the stitched DAG.
+                constexpr NSUInteger valueArgument = 18, structArgument = 29;
+                const NSUInteger btype = [mtype isKindOfClass:structCls] ? structArgument : valueArgument;
+                id binding = [[bindCls alloc] initWithName:pname ?: @"" type:btype access:0 index:0 active:NO arrayLength:0 typeDescription:mtype];
                 if (binding) [arr addObject:binding];
             }
             *outArgs = arr;
