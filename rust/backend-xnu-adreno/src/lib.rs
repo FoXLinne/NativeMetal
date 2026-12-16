@@ -127,6 +127,44 @@ pub const SP_PS_TEXMEMOBJ_BASE_PKT4_HDR_2: u32 = 0x48a9_e402;
 pub const SP_CS_BASE_PKT4_HDR_2: u32 = 0x48a9_b402;
 const CP_LOAD_STATE6_FS_TEX_INDIRECT_MASK: u32 = 0x003F_C000;
 const CP_LOAD_STATE6_FS_TEX_INDIRECT_VAL: u32 = 0x0012_4000;
+
+/// Locate an IB1 address field and its owning packet before uploading the IB2 tail.
+/// The IOKit prepare path and synchronous submission must accept the same packets,
+/// including the 32-dword FD725 start shader bound through SP_CS_BASE.
+#[inline]
+fn ib1_patch_span(ib1_words: &[u32], p: &Ib2Patch) -> Option<(usize, usize)> {
+    let ib1_off = p.ib1_word_offset as usize;
+    if ib1_off == 0
+        || ib1_off.checked_add(2).is_none_or(|e| e > ib1_words.len())
+    {
+        return None;
+    }
+    if ib1_off.checked_add(3).is_some_and(|e| e <= ib1_words.len())
+        && ib1_words[ib1_off - 1] == CP_INDIRECT_BUFFER_PKT7_HDR_3
+        && ib1_words[ib1_off + 2] == p.ib2_word_count
+    {
+        Some((ib1_off - 1, ib1_off + 3))
+    } else if ib1_off >= 2
+        && ib1_words[ib1_off - 2] == CP_LOAD_STATE6_FRAG_PKT7_HDR_3
+        && (ib1_words[ib1_off - 1] & CP_LOAD_STATE6_FS_TEX_INDIRECT_MASK)
+            == CP_LOAD_STATE6_FS_TEX_INDIRECT_VAL
+        && ((ib1_words[ib1_off - 1] >> 22) * 16) == p.ib2_word_count
+    {
+        Some((ib1_off - 2, ib1_off + 2))
+    } else if ib1_words[ib1_off - 1] == SP_PS_TEXMEMOBJ_BASE_PKT4_HDR_2
+        && (p.ib2_word_count % 16) == 0
+        && p.ib2_word_count <= 128
+    {
+        Some((ib1_off - 1, ib1_off + 2))
+    } else if ib1_words[ib1_off - 1] == SP_CS_BASE_PKT4_HDR_2
+        && p.ib2_word_count == 32
+    {
+        Some((ib1_off - 1, ib1_off + 2))
+    } else {
+        None
+    }
+}
+
 const IB2_BLOCK_ALIGN_BYTES: usize = 64;
 const IB2_MAX_DWORDS: u32 = 0x000F_FFFF;
 const MIN_POOLED_IB_BUCKET_BYTES: u64 = 16 * 1024;
@@ -2869,38 +2907,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
                             dbo
                         } else {
                             let ib1_off = p.ib1_word_offset as usize;
-                            if ib1_off == 0
-                                || ib1_off.checked_add(2).is_none_or(|e| e > ib1_words.len())
-                            {
-                                return Err(XnuAdrenoError::InvalidArgument(
-                                    "malformed or out-of-bounds IB2 patch",
-                                ));
-                            }
-                            let pkt_span = if ib1_off.checked_add(3).is_some_and(|e| e <= ib1_words.len())
-                                && ib1_words[ib1_off - 1] == CP_INDIRECT_BUFFER_PKT7_HDR_3
-                                && ib1_words[ib1_off + 2] == p.ib2_word_count
-                            {
-                                Some((ib1_off - 1, ib1_off + 3))
-                            } else if ib1_off >= 2
-                                && ib1_words[ib1_off - 2] == CP_LOAD_STATE6_FRAG_PKT7_HDR_3
-                                && (ib1_words[ib1_off - 1] & CP_LOAD_STATE6_FS_TEX_INDIRECT_MASK)
-                                    == CP_LOAD_STATE6_FS_TEX_INDIRECT_VAL
-                                && ((ib1_words[ib1_off - 1] >> 22) * 16) == p.ib2_word_count
-                            {
-                                Some((ib1_off - 2, ib1_off + 2))
-                            } else if ib1_words[ib1_off - 1] == SP_PS_TEXMEMOBJ_BASE_PKT4_HDR_2
-                                && (p.ib2_word_count % 16) == 0
-                                && p.ib2_word_count <= 128
-                            {
-                                Some((ib1_off - 1, ib1_off + 2))
-                            } else if ib1_words[ib1_off - 1] == SP_CS_BASE_PKT4_HDR_2
-                                && p.ib2_word_count == 32
-                            {
-                                Some((ib1_off - 1, ib1_off + 2))
-                            } else {
-                                None
-                            };
-                            let Some((pkt_start, pkt_end)) = pkt_span else {
+                            let Some((pkt_start, pkt_end)) = ib1_patch_span(ib1_words, p) else {
                                 return Err(XnuAdrenoError::InvalidArgument(
                                     "malformed or out-of-bounds IB2 patch",
                                 ));
@@ -3560,34 +3567,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
                             dbo
                         } else {
                             let ib1_off = p.ib1_word_offset as usize;
-                            if ib1_off == 0
-                                || ib1_off.checked_add(2).is_none_or(|e| e > ib1_words.len())
-                            {
-                                return Err(XnuAdrenoError::InvalidArgument(
-                                    "malformed or out-of-bounds IB2 patch",
-                                ));
-                            }
-                            let pkt_span = if ib1_off.checked_add(3).is_some_and(|e| e <= ib1_words.len())
-                                && ib1_words[ib1_off - 1] == CP_INDIRECT_BUFFER_PKT7_HDR_3
-                                && ib1_words[ib1_off + 2] == p.ib2_word_count
-                            {
-                                Some((ib1_off - 1, ib1_off + 3))
-                            } else if ib1_off >= 2
-                                && ib1_words[ib1_off - 2] == CP_LOAD_STATE6_FRAG_PKT7_HDR_3
-                                && (ib1_words[ib1_off - 1] & CP_LOAD_STATE6_FS_TEX_INDIRECT_MASK)
-                                    == CP_LOAD_STATE6_FS_TEX_INDIRECT_VAL
-                                && ((ib1_words[ib1_off - 1] >> 22) * 16) == p.ib2_word_count
-                            {
-                                Some((ib1_off - 2, ib1_off + 2))
-                            } else if ib1_words[ib1_off - 1] == SP_PS_TEXMEMOBJ_BASE_PKT4_HDR_2
-                                && (p.ib2_word_count % 16) == 0
-                                && p.ib2_word_count <= 128
-                            {
-                                Some((ib1_off - 1, ib1_off + 2))
-                            } else {
-                                None
-                            };
-                            let Some((pkt_start, pkt_end)) = pkt_span else {
+                            let Some((pkt_start, pkt_end)) = ib1_patch_span(ib1_words, p) else {
                                 return Err(XnuAdrenoError::InvalidArgument(
                                     "malformed or out-of-bounds IB2 patch",
                                 ));
@@ -6319,6 +6299,36 @@ mod tests {
             0x00000000, 0x03000000,
         ]);
         let patches = [Ib2Patch { ib1_word_offset: 1, ib2_word_offset: 0, ib2_word_count: 32 }];
+        // The iOS IOKit tunnel uses the unlocked prepare path. Both routes must
+        // relocate the same shader bytes and reject an incorrectly sized tail.
+        let bad = [Ib2Patch { ib2_word_count: 31, ..patches[0] }];
+        assert!(backend.prepare_submit_ib_segments_with_manifest(
+            &[IbSubmitSegment { ib1_words: &ib1, ib2_words: &shader, ib2_patches: &bad }],
+            &[], None, 5_000_000_000,
+        ).is_err());
+        let prepared = backend.prepare_submit_ib_segments_with_manifest(
+            &[IbSubmitSegment { ib1_words: &ib1, ib2_words: &shader, ib2_patches: &patches }],
+            &[], None, 5_000_000_000,
+        ).unwrap();
+        let sb = prepared.sub.buffers[0];
+        let bo = backend.transport().bo_bytes(sb.handle).unwrap();
+        let base = u64::from_le_bytes(bo[4..12].try_into().unwrap());
+        assert_eq!(base, sb.iova + 64);
+        assert_eq!(base & 31, 0);
+        assert_eq!(sb.bytes, 16);
+        assert_eq!(&bo[64..104], unsafe {
+            core::slice::from_raw_parts(shader.as_ptr().cast::<u8>(), 40)
+        });
+        let retired = backend.finish_prepared_submit(prepared, RawSubmitOutcome {
+            res: Ok(NativeAdrenoAbiSubmitReply { fence: 1 }),
+            disable_manifest_flex: false,
+            disable_manifest: false,
+            disable_scoped: false,
+            manifest_flex_used: false,
+            manifest_used: false,
+        }).unwrap();
+        backend.retire(retired).unwrap();
+
         let f = backend.submit_ib_segments_with_manifest(
             &[IbSubmitSegment { ib1_words: &ib1, ib2_words: &shader, ib2_patches: &patches }],
             &[], None, 5_000_000_000,
@@ -6333,7 +6343,6 @@ mod tests {
             core::slice::from_raw_parts(shader.as_ptr().cast::<u8>(), 40)
         });
         backend.retire(f).unwrap();
-        let bad = [Ib2Patch { ib2_word_count: 31, ..patches[0] }];
         assert!(backend.submit_ib_segments_with_manifest(
             &[IbSubmitSegment { ib1_words: &ib1, ib2_words: &shader, ib2_patches: &bad }],
             &[], None, 5_000_000_000,
