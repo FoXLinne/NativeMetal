@@ -3,12 +3,15 @@
 """Compile and run NativeMetal C++ unit tests under ASan/UBSan and verify emitted PM4 with cffdump."""
 from __future__ import annotations
 
+import os
+import shutil
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
 
-GOLDEN_CFFDUMP = Path("/home/rinnrei/Project/23-Temp/sheng-gpu-golden-capture/tools/cffdump")
+GOLDEN_CFFDUMP = Path(os.environ.get("NM_CFFDUMP") or shutil.which("cffdump") or
+                      "/home/rinnrei/Project/23-Temp/sheng-gpu-golden-capture/tools/cffdump")
 GOLDEN_IR3_DIR = Path("/home/rinnrei/Project/23-Temp/sheng-gpu-golden-capture/04_turnip_pm4_ir3/ir3")
 
 
@@ -155,7 +158,9 @@ def run_pm4_a740_tests(repo_root: Path) -> None:
             "SP_CS_NDRANGE_7",
             "CP_EXEC_CS",
             "CP_EVENT_WRITE7",
-            "CACHE_FLUSH7",
+            # Shader writes use A740's clean-only path. The C++ suite separately
+            # verifies CACHE_FLUSH7 for CP_MEM_WRITE followed by a visibility barrier.
+            "CACHE_CLEAN",
             "CACHE_INVALIDATE7",
             "CP_MEM_WRITE",
             "CP_MEM_TO_MEM",

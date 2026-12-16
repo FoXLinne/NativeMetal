@@ -2552,6 +2552,9 @@ void test_phase3_layer3_ubwc4_layout_gmem_and_transitions(const char *rd_ubwc_pa
     auto batch = build_batch(as_gen, cmds, ress, {}, {}, payload);
     NmPm4SegmentedResult res{};
     NmPm4EmitConfig cfg{16384, 256, 1024, 128};
+    // Exercise both UBWC paths even when the A740 cost model prefers SYSMEM
+    // for a single draw. The second pass explicitly requests SYSMEM.
+    cfg.flags |= NM_PM4_EMIT_FLAG_PREFER_GMEM_1X;
     assert(nm_pm4_a740_emit_batch(batch.data(), batch.size(), as_gen, &cfg, &res) == NM_EMIT_OK);
     assert_no_non_context_reg_in_crb_and_ccu_cntl_wfi(res.words, res.word_count, true);
     if (rd_ubwc_path) {
