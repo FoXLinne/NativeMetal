@@ -23,6 +23,42 @@ thread_local uint32_t g_pm4_last_op = 0u;
 thread_local const char *g_pm4_last_tag = "none";
 thread_local NmRenderPassBeginPayload g_pm4_last_rp{};
 thread_local bool g_pm4_has_rp = false;
+
+// Decode geometry only on failure. Never include client pointers or buffer contents.
+bool describe_failed_operation(const uint8_t *bytes, size_t len) {
+    if (!bytes || len < sizeof(NmCommandBatchHeader)) return false;
+    NmCommandBatchHeader hdr{};
+    std::memcpy(&hdr, bytes, sizeof(hdr));
+    const uint64_t off = uint64_t(hdr.commands_offset) + uint64_t(g_pm4_last_ci) * sizeof(NmCommandRecord);
+    if (g_pm4_last_ci >= hdr.command_count || off + sizeof(NmCommandRecord) > len) return false;
+    NmCommandRecord cmd{};
+    std::memcpy(&cmd, bytes + off, sizeof(cmd));
+    const auto &site = nm::pm4::g_emit_fail_site;
+    const auto *a = cmd.inline_args;
+    if (cmd.opcode == NM_CMD_DISPATCH_COMPUTE) {
+        std::snprintf(g_pm4_err_detail, sizeof(g_pm4_err_detail),
+            "ci=%u op=%u tag=%s line=%d groups=%ux%ux%u local=%ux%ux%u last=%ux%ux%u",
+            g_pm4_last_ci, cmd.opcode, g_pm4_last_tag, site.line,
+            uint32_t(a[0]), uint32_t(a[0] >> 32), uint32_t(a[1]),
+            uint32_t(a[2]), uint32_t(a[2] >> 32), uint32_t(a[3]),
+            uint32_t(a[1] >> 32) & 0xffffu, uint32_t(a[1] >> 48), uint32_t(a[3] >> 32));
+        return true;
+    }
+    if (cmd.opcode == NM_CMD_BLIT_COPY_TEXTURE_TO_BUFFER || cmd.opcode == NM_CMD_BLIT_COPY_BUFFER_TO_TEXTURE) {
+        const uint64_t cp_off = uint64_t(hdr.payload_offset) + cmd.payload_offset;
+        if (cmd.payload_bytes < sizeof(NmBufferTextureCopyPayload) ||
+            cp_off + sizeof(NmBufferTextureCopyPayload) > len) return false;
+        NmBufferTextureCopyPayload cp{};
+        std::memcpy(&cp, bytes + cp_off, sizeof(cp));
+        std::snprintf(g_pm4_err_detail, sizeof(g_pm4_err_detail),
+            "ci=%u op=%u tag=%s line=%d tex=%ux%u fmt=%u lay=%u origin=%u,%u copy=%ux%u pitch=%u/%u flags=%u",
+            g_pm4_last_ci, cmd.opcode, g_pm4_last_tag, site.line, cp.tex_width, cp.tex_height,
+            cp.pixel_format, cp.tex_layout, cp.origin_x, cp.origin_y, cp.copy_width, cp.copy_height,
+            cp.tex_bytes_per_row, cp.buf_bytes_per_row, cp.flags);
+        return true;
+    }
+    return false;
+}
 } // namespace
 
 namespace nm::pm4 {
@@ -3587,6 +3623,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
         g_pm4_last_ci = ci;
         g_pm4_last_op = cmd.opcode;
         g_pm4_last_tag = "cmd";
+        nm::pm4::emit_set_current_command(ci, cmd.opcode);
         if (gmem_ccu_active && cmd.opcode != NM_CMD_BEGIN_PASS) {
             st = ensure_sysmem_ccu_mode();
             if (st != NM_EMIT_OK) return st;
@@ -7970,8 +8007,9 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
             }
 
             case NM_CMD_DISPATCH_COMPUTE: {
+                g_pm4_last_tag = "cs_validate";
                 if (!writer.compute_state().valid) {
-                    return NM_EMIT_ERR_INVALID_ARGUMENT;
+                    return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
                 }
                 const uint32_t gx = static_cast<uint32_t>(cmd.inline_args[0] & 0xFFFFFFFFu);
                 const uint32_t gy = static_cast<uint32_t>(cmd.inline_args[0] >> 32);
@@ -7983,30 +8021,30 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                 const uint32_t lz = static_cast<uint32_t>(cmd.inline_args[3] & 0xFFFFFFFFu);
                 const uint32_t raw_llz = static_cast<uint32_t>((cmd.inline_args[3] >> 32) & 0xFFFFu);
                 if ((cmd.inline_args[3] >> 48) != 0ULL) {
-                    return NM_EMIT_ERR_INVALID_ARGUMENT;
+                    return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
                 }
                 const uint64_t bindless_va = cmd.inline_args[4];
 
                 if (gx == 0 || gy == 0 || gz == 0 || lx == 0 || ly == 0 || lz == 0 ||
                     lx > 1024 || ly > 1024 || lz > 64) {
-                    return NM_EMIT_ERR_INVALID_ARGUMENT;
+                    return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
                 }
                 const uint64_t local_invocations =
                     static_cast<uint64_t>(lx) * static_cast<uint64_t>(ly) * static_cast<uint64_t>(lz);
                 if (local_invocations > 1024u) {
-                    return NM_EMIT_ERR_INVALID_ARGUMENT;
+                    return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
                 }
                 const uint32_t llx = raw_llx ? raw_llx : lx;
                 const uint32_t lly = raw_lly ? raw_lly : ly;
                 const uint32_t llz = raw_llz ? raw_llz : lz;
                 if (llx > lx || lly > ly || llz > lz) {
-                    return NM_EMIT_ERR_INVALID_ARGUMENT;
+                    return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
                 }
                 const uint64_t gsx = static_cast<uint64_t>(gx - 1u) * static_cast<uint64_t>(lx) + static_cast<uint64_t>(llx);
                 const uint64_t gsy = static_cast<uint64_t>(gy - 1u) * static_cast<uint64_t>(ly) + static_cast<uint64_t>(lly);
                 const uint64_t gsz = static_cast<uint64_t>(gz - 1u) * static_cast<uint64_t>(lz) + static_cast<uint64_t>(llz);
                 if (gsx > UINT32_MAX || gsy > UINT32_MAX || gsz > UINT32_MAX) {
-                    return NM_EMIT_ERR_INVALID_ARGUMENT;
+                    return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
                 }
                 if (bindless_va != 0 && (bindless_va & 0x3Fu) != 0) {
                     return NM_EMIT_ERR_INVALID_ALIGNMENT;
@@ -8019,6 +8057,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                 const uint32_t worst_case =
                     44u + (const_vec4s > 0 ? (4u + const_dwords) : 0u) + (cs_instrlen_wa ? 8u : 0u);
 
+                g_pm4_last_tag = "cs_state";
                 st = writer.ensure_budget(worst_case, n_bos + 1, n_relocs, NM_IB_SEG_CONTAINS_COMPUTE);
                 if (st != NM_EMIT_OK) return st;
                 st = attach_cmd_refs();
@@ -8164,6 +8203,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                 st = writer.emit_reg32(nd7);
                 if (st != NM_EMIT_OK) return st;
 
+                g_pm4_last_tag = "cs_exec";
                 const uint32_t my_cs_idx = batch_cs_dispatch_idx++;
                 if ((env_cs_dispatch_max >= 0 && static_cast<int32_t>(my_cs_idx) >= env_cs_dispatch_max) ||
                     (env_cs_dispatch_skip >= 0 && static_cast<int32_t>(my_cs_idx) == env_cs_dispatch_skip)) {
@@ -9500,11 +9540,12 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
 
             case NM_CMD_BLIT_COPY_BUFFER_TO_TEXTURE:
             case NM_CMD_BLIT_COPY_TEXTURE_TO_BUFFER: {
+                g_pm4_last_tag = "copy_validate";
                 BarrierOriginScope origin_a2d(writer, NmBarrierOrigin::A2dBlit);
                 // Phase 3 Layer 8A: Hardware A2D Buffer <-> Texture region copy (Linear, TILED_6_3, UBWC_4),
                 // plus 4B-aligned CP_MEM_TO_MEM row copy when Linear <-> Linear is not 64B-aligned.
                 if (cmd.payload_bytes < sizeof(NmBufferTextureCopyPayload)) {
-                    return NM_EMIT_ERR_INVALID_ARGUMENT;
+                    return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
                 }
                 NmBufferTextureCopyPayload cp{};
                 std::memcpy(&cp, batch_bytes + hdr.payload_offset + cmd.payload_offset, sizeof(cp));
@@ -9517,7 +9558,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                     cp.tex_width == 0u || cp.tex_height == 0u ||
                     cp.copy_width == 0u || cp.copy_height == 0u ||
                     cp.buf_bytes_per_row == 0u || cp.tex_bytes_per_row == 0u) {
-                    return NM_EMIT_ERR_INVALID_ARGUMENT;
+                    return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
                 }
                 if (static_cast<uint64_t>(cp.origin_x) + static_cast<uint64_t>(cp.copy_width) > cp.tex_width ||
                     static_cast<uint64_t>(cp.origin_y) + static_cast<uint64_t>(cp.copy_height) > cp.tex_height) {
@@ -9526,7 +9567,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                 if (cp.tex_layout != NM_LAYOUT_LINEAR &&
                     cp.tex_layout != NM_LAYOUT_TILED_6_3 &&
                     cp.tex_layout != NM_LAYOUT_UBWC_4) {
-                    return NM_EMIT_ERR_INVALID_ARGUMENT;
+                    return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
                 }
                 uint32_t bc_bw = 1u, bc_bh = 1u;
                 const uint16_t bc_alias = bc_raw_copy_alias_format(cp.pixel_format, bc_bw, bc_bh);
@@ -9556,7 +9597,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                 const uint64_t row_bytes = static_cast<uint64_t>(cp.copy_width) * static_cast<uint64_t>(bpp);
                 if (cp.buf_bytes_per_row < row_bytes ||
                     cp.tex_bytes_per_row < static_cast<uint64_t>(cp.origin_x + cp.copy_width) * static_cast<uint64_t>(bpp)) {
-                    return NM_EMIT_ERR_INVALID_ARGUMENT;
+                    return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
                 }
 
                 const bool b2t = (cmd.opcode == NM_CMD_BLIT_COPY_BUFFER_TO_TEXTURE);
@@ -9595,6 +9636,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                     }
                 }
 
+                g_pm4_last_tag = use_a2d ? "copy_a2d" : "copy_linear";
                 if (!use_a2d) {
                     // Non-64B-aligned fallback: strictly Linear <-> Linear 4B-aligned CP_MEM_TO_MEM row copy.
                     if (cp.tex_layout != NM_LAYOUT_LINEAR) {
@@ -10765,6 +10807,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
         t_prof_batch_site = false;
         if (st != NM_EMIT_OK) return st;
     }
+    g_pm4_last_tag = "finish";
     st = writer.finish(out);
     if (st == NM_EMIT_OK) {
         if (batch_gmem_emitted > 0ULL) {
@@ -11033,6 +11076,7 @@ NmEmitStatus emit_batch_cabi_impl(const uint8_t *batch_bytes, size_t batch_len,
     g_pm4_last_ci = 0u;
     g_pm4_last_op = 0u;
     g_pm4_last_tag = "none";
+    nm::pm4::emit_fail_reset();
     g_pm4_has_rp = false;
 
 #if defined(__EXCEPTIONS) && __EXCEPTIONS
@@ -11068,7 +11112,9 @@ NmEmitStatus emit_batch_cabi_impl(const uint8_t *batch_bytes, size_t batch_len,
         NmEmitStatus st = nm::pm4::emit_command_batch_opts(
             batch_bytes, batch_len, expected_as_generation, limits, verify_checksum, batch);
         if (st != NM_EMIT_OK) {
-            if (g_pm4_has_rp) {
+            if (describe_failed_operation(batch_bytes, batch_len)) {
+                // The current compute or blit operation supersedes a preceding render pass.
+            } else if (g_pm4_has_rp) {
                 const auto &r = g_pm4_last_rp;
                 std::snprintf(g_pm4_err_detail, sizeof(g_pm4_err_detail),
                     "ci=%u op=%u tag=%s rp=%ux%u s=%u mode=%u res=%u c=%u(fmt=%u,lay=%u,ld=%u,st=%u,str=%u) ds=%u(fmt=%u,lay=%u,ld=%u)",

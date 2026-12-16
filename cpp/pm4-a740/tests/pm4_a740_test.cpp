@@ -618,6 +618,10 @@ void test_164_hardware_and_split_regressions() {
         assert(nm_pm4_a740_emit_batch(b1.data(), b1.size(), as_gen, nullptr, &res) ==
                NM_EMIT_ERR_INVALID_ARGUMENT);
 
+        assert(std::strstr(nm_pm4_a740_last_error_detail(), "local=32x32x2"));
+        uint32_t fail_ci = 0, fail_op = 0;
+        assert(nm_pm4_a740_take_last_failure(nullptr, 0, &fail_ci, &fail_op) == 1);
+        assert(fail_ci == 1 && fail_op == NM_CMD_DISPATCH_COMPUTE);
         NmCommandRecord disp_ovf{};
         disp_ovf.opcode = NM_CMD_DISPATCH_COMPUTE;
         disp_ovf.inline_args[0] = 0x10000000ULL | (1ULL << 32); // 0x10000000 * 64 = 0x400000000 > u32!
