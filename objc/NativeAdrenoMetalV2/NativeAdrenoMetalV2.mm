@@ -20229,7 +20229,7 @@ struct NMV2ReflectionObjectBuilder {
     [self _ensureStitchReflection];
     return _stitchArguments ?: @[];
 }
-- (NSArray *)bindings { return @[]; }
+- (NSArray *)bindings { return [self arguments]; }
 - (NSArray *)importedLibraries { return @[]; }
 - (NSArray *)importedSymbols { return @[]; }
 - (NSArray *)relocations { return @[]; }
@@ -41621,7 +41621,8 @@ static NMV2StitchGraphData *nm_v2_flatten_stitch_graph(MTLFunctionStitchingGraph
                     if (childIdx < 0) return -1;
                     flat.args.push_back(NMV2FlatStitchArg{0u, (uint32_t)childIdx});
                 } else {
-                    errMsg = @"MTLFunctionStitchingFunctionNode argument has unsupported node type";
+                    errMsg = [NSString stringWithFormat:@"stitch input for %@ uses %@",
+                              callee, NSStringFromClass([arg class])];
                     return -1;
                 }
             }
@@ -41964,6 +41965,26 @@ static NMV2StitchGraphData *nm_v2_flatten_stitch_graph(MTLFunctionStitchingGraph
                                                                        error:&compilerErr];
             if (stitchedLib) {
                 return stitchedLib;
+            }
+            // A graph arity error can come from an omitted implicit Core Image argument.
+            // Record its signature and node counts without logging shader source or data.
+            NSString *reason = compilerErr.localizedDescription;
+            if ([reason containsString:@"input(s)"]) {
+                for (NMV2Function *fn in resolvedFuncs) {
+                    if (![reason containsString:[NSString stringWithFormat:@"'%@'", fn.name]]) continue;
+                    BOOL readBeforeLink = NO;
+                    NMV2_LOCK(fn) { readBeforeLink = fn->_stitchReflectionParsed; }
+                    NSArray<id<MTLBinding>> *args = [fn bindings];
+                    for (MTLFunctionStitchingGraph *g in graphs) {
+                        for (MTLFunctionStitchingFunctionNode *node in g.nodes) {
+                            if (![node.name isEqualToString:fn.name]) continue;
+                            nm_v2_oslog_err("stitch callee=%s graph=%lu reflected=%lu read=%d last=%s type=%ld",
+                                fn.name.UTF8String, (unsigned long)node.arguments.count,
+                                (unsigned long)args.count, readBeforeLink,
+                                args.lastObject.name.UTF8String ?: "-", (long)args.lastObject.type);
+                        }
+                    }
+                }
             }
             nm_v2_diag_logf("newLibraryWithStitchedDescriptor: MTLCompiler fallback err=%s",
                             compilerErr.localizedDescription.UTF8String ?: "unknown");

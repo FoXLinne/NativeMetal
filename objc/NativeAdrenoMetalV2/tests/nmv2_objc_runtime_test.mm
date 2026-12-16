@@ -1611,6 +1611,8 @@ static void test_imagefilter_stitch_destination(id<MTLDevice> dev) {
     }
     id fn = [lib newFunctionWithName:@"nm_ci_color"];
     NSArray<id<MTLBinding>> *args = ((id (*)(id, SEL))objc_msgSend)(fn, sel_registerName("arguments"));
+    NSArray *bindings = ((id (*)(id, SEL))objc_msgSend)(fn, sel_registerName("bindings"));
+    assert([bindings isEqualToArray:args]);
     assert(args.count == 2);
     assert([args[0].name isEqualToString:@"im"] && args[0].type == 18);
     assert([args[1].name isEqualToString:@"_dst"] && args[1].type == 29);
