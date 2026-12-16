@@ -23,6 +23,9 @@ extern "C" {
  * single-sample GMEM preference, subject to normal eligibility and costs. */
 #define NM_PM4_EMIT_FLAG_PREFER_GMEM_1X (1u << 2)
 
+/* FD725 uses two equal visibility streams with gen1 four-word tile selection. */
+#define NM_PM4_EMIT_FLAG_A725_CONCURRENT_BIN (1u << 3)
+
 #define NM_PM4_LRZ_MAX_SLOTS 12u
 #define NM_PM4_LRZ_TRACKER_FLAG_DISABLE_CROSS_PASS (1u << 0)
 

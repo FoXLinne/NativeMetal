@@ -14990,7 +14990,7 @@ void test_pr71_fastsync_a740_vsc_gate_and_etc2_astc() {
 
         auto blob = build_batch(as_gen, cmds, ress, {}, {}, pay);
 
-        auto run_chip = [&](uint32_t chip_id, NmPm4PassEmitStats &out_st) {
+        auto run_chip = [&](uint32_t chip_id, NmPm4PassEmitStats &out_st, bool concurrent = false) {
             NmPm4LrzTracker lrz{};
             lrz.slot_bytes = 512u * 1024u;
             for (uint32_t si = 0u; si < NM_PM4_LRZ_MAX_SLOTS; ++si) {
@@ -15008,6 +15008,10 @@ void test_pr71_fastsync_a740_vsc_gate_and_etc2_astc() {
             cfg.lrz_tracker = &lrz;
             cfg.vsc_bo_va = 0x00000001C0000000ULL;
             cfg.vsc_bo_bytes = (chip_id == NM_ADRENO750_CHIP_ID) ? NM_A750_VSC_MIN_BO_BYTES : NM_A740_VSC_MIN_BO_BYTES;
+            if (concurrent) {
+                cfg.vsc_bo_bytes = 16u << 20;
+                cfg.flags |= NM_PM4_EMIT_FLAG_A725_CONCURRENT_BIN;
+            }
             nm_pm4_a740_reset_pass_emit_stats();
             NmPm4SegmentedResult res{};
             assert(nm_pm4_a740_emit_batch(blob.data(), blob.size(), as_gen, &cfg, &res) == NM_EMIT_OK);
@@ -15035,6 +15039,17 @@ void test_pr71_fastsync_a740_vsc_gate_and_etc2_astc() {
         assert(count_pkt7(w_a740, CP_SET_BIN_DATA5_OFFSET) == 0u);
 
         NmPm4PassEmitStats st_a750{};
+        for (bool concurrent : {false, true}) {
+            NmPm4PassEmitStats st{};
+            const auto words = run_chip(NM_ADRENO725_CHIP_ID, st, concurrent);
+            assert(st.gmem_emitted == 1u && st.sysmem_emitted == 0u);
+            assert(count_events(words, VSC_BINNING_START) == 1u);
+            assert(count_events(words, VSC_BINNING_END) == 1u);
+            assert(count_events(words, LRZ_FLUSH_INVALIDATE) >= 2u);
+            assert(count_pkt7(words, CP_SET_BIN_DATA5_OFFSET) >= 2u);
+            assert(count_pkt7(words, CP_MEM_TO_SCRATCH_MEM) == 1u);
+            assert((count_pkt7(words, CP_BV_BR_COUNT_OPS) >= 3u) == concurrent);
+        }
         const auto w_a750 = run_chip(NM_ADRENO750_CHIP_ID, st_a750);
         assert(st_a750.gmem_emitted == 1u && st_a750.sysmem_emitted == 0u);
         assert(count_events(w_a750, static_cast<uint32_t>(VSC_BINNING_START)) == 1u);

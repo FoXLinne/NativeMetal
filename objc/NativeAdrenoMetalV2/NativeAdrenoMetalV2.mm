@@ -16721,13 +16721,15 @@ static inline BOOL nm_v2_diag_sky_enabled() {
 // Shared heap color texture layout decision used identically by both
 // heapTextureSizeAndAlignWithDescriptor: and _newHeapTextureWithDescriptor:
 // so explicit placement offsets and allocated sizes always match bit-for-bit.
-static inline BOOL nm_v2_tiled63_mips_enabled(uint32_t chipId) {
+static inline BOOL nm_v2_tiled63_mips_enabled(uint32_t chipId, MTLStorageMode storage) {
     static const int sEnv = []() -> int {
         const char *e = getenv("NATIVE_METAL_DISABLE_TILED_MIPS");
         if (e != nullptr && e[0] != '\0') return (strcmp(e, "0") == 0) ? 1 : 0;
         return -1;
     }();
-    return (sEnv >= 0) ? (sEnv != 0 ? YES : NO) : ((chipId == NM_ADRENO750_CHIP_ID) ? YES : NO);
+    if (sEnv >= 0) return sEnv != 0;
+    return chipId == NM_ADRENO750_CHIP_ID ||
+        (chipId == NM_ADRENO725_CHIP_ID && storage == MTLStorageModePrivate);
 }
 
 static inline BOOL nm_v2_multimip_ubwc_enabled(void) {
@@ -16886,7 +16888,7 @@ static inline uint16_t nm_v2_heap_color_layout_for_desc(MTLTextureDescriptor *de
     // v264: Enable Adreno 750 TILE6_3 (TILE_ALL) for multi-mip, multi-slice (2DArray/Cube),
     // BC/ASTC compressed, and Private/ShaderRead heap color textures so TPL1/UCHE get full 2D
     // macrotile cache locality instead of LINEAR thrashing.
-    if (nm_v2_tiled63_mips_enabled(chipId) &&
+    if (nm_v2_tiled63_mips_enabled(chipId, desc.storageMode) &&
         nm_v2_is_tiled63_color_tex_type(desc.textureType) &&
         !nm_v2_has_16bit_tiled63_view_hazard(desc, fmt)) {
         if ((mips > 1 || slices > 1) && (desc.width >= 16 || desc.height >= 16)) {
@@ -38234,7 +38236,7 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
         NmV2LinearMipLayout mipLayout{};
         uint16_t chosenLayout = NM_LAYOUT_LINEAR;
         int32_t mrc = NM_V2_ERR_UNSUPPORTED;
-        if (nm_v2_tiled63_mips_enabled(chipId) &&
+        if (nm_v2_tiled63_mips_enabled(chipId, desc.storageMode) &&
             nm_v2_is_tiled63_color_tex_type(desc.textureType) &&
             (desc.width >= 16 || desc.height >= 16) &&
             !nm_v2_has_16bit_tiled63_view_hazard(desc, fmt)) {
@@ -38338,7 +38340,7 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
     // or non-UBWC Private/RT formats >= 16x16) use TILE6_3 macrotile layout. Small Shared UI glyphs
     // stay on the fast linear small-slab path below.
     const BOOL isBc = (nm_v2_is_bc_format(fmt) != 0u);
-    if (nm_v2_tiled63_mips_enabled(chipId) && sampleCount == 1 && !is3D && mips == 1 && layers == 1 &&
+    if (nm_v2_tiled63_mips_enabled(chipId, desc.storageMode) && sampleCount == 1 && !is3D && mips == 1 && layers == 1 &&
         nm_v2_is_tiled63_color_tex_type(desc.textureType) &&
         desc.width >= 16 && desc.height >= 16 &&
         !nm_v2_has_16bit_tiled63_view_hazard(desc, fmt) &&
@@ -43908,7 +43910,9 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
         const char *env = getenv("NM_DISABLE_SDS");
         sDisableSds = (env != nullptr && env[0] == '1');
     });
-    const BOOL isA750Pso = (nm_v2_state_chip_id(st) == NM_ADRENO750_CHIP_ID);
+    const uint32_t psoChip = nm_v2_state_chip_id(st);
+    const BOOL buildBinningState = psoChip == NM_ADRENO750_CHIP_ID ||
+        (psoChip == NM_ADRENO725_CHIP_ID && descriptor.depthAttachmentPixelFormat != MTLPixelFormatInvalid);
     uint32_t sdsWords[1024];
     uint32_t sdsWritten = 0u;
     if (!sDisableSds) {
@@ -43931,7 +43935,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
         const char *env = getenv("NM_DISABLE_BINNING_VS");
         sDisableBinningVsBuild = (env != nullptr && env[0] != '\0' && env[0] != '0');
     });
-    if (isA750Pso && !sDisableSds && !sDisableBinningVsBuild && sdsWritten > 0u && linkedFromAir &&
+    if (buildBinningState && !sDisableSds && !sDisableBinningVsBuild && sdsWritten > 0u && linkedFromAir &&
         vsFn->_hasAirCompiled && vsHasAirSource &&
         vsFn->_airCompiled.reflection.output_count > 1u) {
         NMV2Function *binVs = nil;
@@ -44155,7 +44159,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
     // `SP_PS_CNTL_0.VARYING=0`, `EARLYPREAMBLE=0`) matching Mesa Turnip `tu_shader.cc:3028`
     // (`tu6_emit_vpc(..., NULL)`), even when a stripped binning VS is disabled or ineligible.
     // Otherwise VPC stalls 125-230ms per pass exporting varyings to a disabled FS!
-    if (isA750Pso && !sDisableSds && sdsWritten > 0u && pso->_binningSdsSlab == nil) {
+    if (buildBinningState && !sDisableSds && sdsWritten > 0u && pso->_binningSdsSlab == nil) {
         NmV2RenderPipelineDesc binTpl = pso->_descTemplate;
         binTpl.fs_flags = 0u;
         binTpl.ps_sysval_regs = 0u;

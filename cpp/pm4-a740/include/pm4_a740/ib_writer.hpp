@@ -50,6 +50,11 @@ struct IbLimits {
     uint32_t oq_scratch_bytes = 0u;
     NmResourceToken oq_scratch_token{};
     bool prefer_gmem_1x = false;
+    bool a725_concurrent_bin = false;
+
+    [[nodiscard]] uint32_t vsc_slot_bytes() const {
+        return a725_concurrent_bin ? vsc_bo_bytes / 2u : vsc_bo_bytes;
+    }
 };
 
 // Optional 64-byte POD compute shader reflection payload passed via
@@ -641,7 +646,9 @@ private:
     }
     [[nodiscard]] uint32_t ib1_preamble_dwords() const {
         if (present_only_) return 15;
-        return is_a750() ? kIb1PreambleDwordsA750 : kIb1PreambleDwordsA740 + (is_a725() ? 54u : 0u);
+        if (is_a750()) return kIb1PreambleDwordsA750;
+        return kIb1PreambleDwordsA740 + (is_a725() ? 54u : 0u) +
+               (limits_.a725_concurrent_bin ? 20u : 0u);
     }
     [[nodiscard]] uint32_t preamble_tail_dwords() const {
         return limits_.emit_ib1_preamble && !present_only_ && is_a725() ? 32u : 0u;

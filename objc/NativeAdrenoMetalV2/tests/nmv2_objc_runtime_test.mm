@@ -3370,6 +3370,23 @@ static void test_chip_aware_single_sample_and_air_flags(id<MTLDevice> dev) {
     assert(nm_v2_host_test_air_compile_flags(dev, YES, 2u) == kA740FsDefault);
     assert(nm_v2_host_test_air_compile_flags(dev, YES, 4u) == kA740FsDefault);
 
+    // Marble uses the same AIR flags and tiles private mip chains, including heap textures.
+    (void)nm_v2_host_test_set_chip_id(dev, NM_AIR_CHIP_ADRENO_725);
+    assert(nm_v2_host_test_air_compile_flags(dev, NO, 1u) == kA740VsDefault);
+    assert(nm_v2_host_test_air_compile_flags(dev, YES, 4u) == kA740FsDefault);
+    MTLTextureDescriptor *mipDesc = [MTLTextureDescriptor
+        texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:128 height:128 mipmapped:YES];
+    mipDesc.usage = MTLTextureUsageShaderRead;
+    mipDesc.storageMode = MTLStorageModePrivate;
+    id<MTLTexture> privateMip = [dev newTextureWithDescriptor:mipDesc];
+    id<MTLTexture> heapMip = [heap newTextureWithDescriptor:mipDesc];
+    assert(privateMip && nm_v2_host_test_texture_layout(privateMip) == NM_LAYOUT_TILED_6_3);
+    assert(heapMip && nm_v2_host_test_texture_layout(heapMip) == NM_LAYOUT_TILED_6_3);
+    mipDesc.storageMode = MTLStorageModeShared;
+    id<MTLTexture> sharedMip = [dev newTextureWithDescriptor:mipDesc];
+    assert(sharedMip && nm_v2_host_test_texture_layout(sharedMip) == NM_LAYOUT_LINEAR);
+    (void)nm_v2_host_test_set_chip_id(dev, NM_AIR_CHIP_ADRENO_740);
+
     // Empty env strings must fall back to chip default (A740 -> single-sample ON, tier2 ON).
     setenv("NATIVE_METAL_SINGLE_SAMPLE", "", 1);
     setenv("NATIVE_METAL_TIER2_ARGBUF", "", 1);

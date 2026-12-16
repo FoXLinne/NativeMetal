@@ -2581,9 +2581,11 @@ NmEmitStatus IbWriter::ensure_a740_3d_static_init() {
     //   barrier slot 4 to 0 while paused, then enter BR WITHOUT CONCURRENT_BIN_DISABLE!
     // - Otherwise switch to BR-only with CONCURRENT_BIN_DISABLE (Mesa tu_cmd_buffer.cc:2536).
     const bool enable_cb =
-        a750 && a750_concurrent_bin_enabled() &&
         limits_.vsc_bo_va != 0ULL &&
-        limits_.vsc_bo_bytes >= NM_A750_VSC_CB_MIN_BO_BYTES;
+        ((a750 && a750_concurrent_bin_enabled() &&
+          limits_.vsc_bo_bytes >= NM_A750_VSC_CB_MIN_BO_BYTES) ||
+         (a725 && limits_.a725_concurrent_bin &&
+          limits_.vsc_slot_bytes() >= NM_A740_VSC_MIN_BO_BYTES));
     if (enable_cb) {
         const uint32_t set_off[2] = {
             CP_BV_BR_COUNT_OPS_0_OP(PIPE_SET_BR_OFFSET),

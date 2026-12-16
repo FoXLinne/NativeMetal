@@ -106,6 +106,15 @@ type ActiveTransport = backend_xnu_adreno::transport::MockXnuTransport;
 const NM_PM4_EMIT_FLAG_GMEM_IB2: u32 = 1 << 0;
 #[allow(dead_code)]
 const NM_PM4_EMIT_FLAG_NO_RELOC_TABLES: u32 = 1 << 1;
+#[allow(dead_code)]
+const NM_PM4_EMIT_FLAG_A725_CONCURRENT_BIN: u32 = 1 << 3;
+
+#[allow(dead_code)]
+fn a725_concurrent_bin(chip_id: u32) -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    chip_id == native_metal_schema::ADRENO725_CHIP_ID
+        && *ENABLED.get_or_init(|| std::env::var("NM_A725_CONCURRENT_BIN").as_deref() == Ok("1"))
+}
 
 #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
 const NM_PM4_LRZ_MAX_SLOTS: usize = 12;
@@ -10483,9 +10492,15 @@ fn batch_commit_impl(
                 let vsc_disabled = if vsc_override >= 0 {
                     vsc_override != 0
                 } else {
-                    !is_a750
+                    !is_a750 && d.chip_id != native_metal_schema::ADRENO725_CHIP_ID
                 };
-                if !vsc_disabled {
+                // Avoid wiring visibility streams for 2D-only clients on marble.
+                let wants_vsc = d.chip_id != native_metal_schema::ADRENO725_CHIP_ID
+                    || opt_prepared.as_ref().map_or_else(
+                        || taken_plan.has_depth_pass(),
+                        |p| p.telemetry.depth_pass_count > 0,
+                    );
+                if !vsc_disabled && wants_vsc {
                     let has_rp = opt_prepared.as_ref().map_or_else(
                         || taken_plan.pass_count() > 0,
                         |p| p.telemetry.sysmem_pass_count > 0 || p.telemetry.gmem_pass_count > 0,
@@ -10520,11 +10535,12 @@ fn batch_commit_impl(
                         } else {
                             static A740_VSC_BO_BYTES_CFG: std::sync::OnceLock<u64> =
                                 std::sync::OnceLock::new();
-                            *A740_VSC_BO_BYTES_CFG.get_or_init(|| {
+                            let slot = *A740_VSC_BO_BYTES_CFG.get_or_init(|| {
                                 parse_vsc_bo_bytes(
                                     std::env::var("NATIVE_METAL_VSC_BO_MB").ok().as_deref(),
                                 )
-                            })
+                            });
+                            if a725_concurrent_bin(d.chip_id) { slot * 2 } else { slot }
                         };
                         let req = ResourceAllocRequest {
                             kind: ResourceKind::Buffer as u16,
@@ -11087,7 +11103,10 @@ fn batch_commit_impl(
                 max_segments: DESKTOP_MAX_SEGMENTS,
                 chip_id: d.chip_id,
                 flags: (if enable_ib2 { NM_PM4_EMIT_FLAG_GMEM_IB2 } else { 0 })
-                    | NM_PM4_EMIT_FLAG_NO_RELOC_TABLES,
+                    | NM_PM4_EMIT_FLAG_NO_RELOC_TABLES
+                    | if a725_concurrent_bin(d.chip_id) && vsc_bo_va != 0 {
+                        NM_PM4_EMIT_FLAG_A725_CONCURRENT_BIN
+                    } else { 0 },
                 lrz_scratch_va,
                 lrz_scratch_bytes,
                 reserved_lrz: 0,

@@ -2553,10 +2553,10 @@ NmEmitStatus emit_gmem_binning_pass_end(IbWriter &writer, uint64_t vsc_bo_va,
     // Adreno 750 (Mesa tu_cmd_buffer.cc:3643-3694): snapshot VSC_CHANNEL_VISIBILITY(0..31)
     // to VSC state memory and load it into CP scratch memory so per-tile CP_REG_TEST
     // (SOURCE_SCRATCH_MEM) can skip empty tiles safely across Level-1 preemption.
-    if (writer.is_a750()) {
+    if (writer.is_a750() || writer.is_a725()) {
         const uint32_t state_off = (vsc && vsc->size_offset)
             ? (vsc->size_offset + 0x1000u)
-            : NM_A750_VSC_STATE_OFFSET;
+            : (writer.is_a725() ? NM_A740_VSC_STATE_OFFSET : NM_A750_VSC_STATE_OFFSET);
         const uint64_t vsc_state_va = vsc_bo_va + state_off;
         const uint32_t reg2mem[3] = {
             CP_REG_TO_MEM_0_REG(REG_A6XX_VSC_CHANNEL_VISIBILITY(0)) |
