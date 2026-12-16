@@ -698,6 +698,7 @@ public:
         prune_unwritten_device_buffer_access();
         out.status = NM_AIR_OK;
         out.nir = b_.shader;
+        out.used_structured_cfg = used_structured_cfg_;
         out.meta = std::move(meta_);
         return out;
     }
@@ -707,6 +708,7 @@ private:
     const AirModule *cur_mod_;
     const AirEntryPointMeta &entry_;
     const LoweringOptions &opts_;
+    bool used_structured_cfg_ = false;
     const std::unordered_map<uint32_t, FuncConstBinding> *cur_func_constants_ = nullptr;
     bool uses_buffer_va_table_ = false;
     uint32_t imageblock_stride_ = 0;
@@ -10282,6 +10284,7 @@ private:
         prune_unwritten_device_buffer_access();
         out.status = NM_AIR_OK;
         out.nir = b_.shader;
+        out.used_structured_cfg = used_structured_cfg_;
         out.meta = std::move(meta_);
         return out;
     }
@@ -14087,11 +14090,12 @@ private:
                 return true;
             };
 
+            used_structured_cfg_ = true;
             return emit_range(entry_it->second, EXIT, false);
         };
 
         if (is_dag) {
-            if (!s_disable_structured_cfg) {
+            if (!s_disable_structured_cfg && !opts_.force_flat_cfg) {
                 std::vector<DagSuperNode> snodes;
                 std::unordered_map<uint32_t, uint32_t> bb_to_sn;
                 snodes.reserve(topo.size());
@@ -14436,7 +14440,7 @@ private:
                     }
 
                     if (!irreducible) {
-                        if (!s_disable_structured_cfg) {
+                        if (!s_disable_structured_cfg && !opts_.force_flat_cfg) {
                             std::vector<DagSuperNode> dnodes;
                             dnodes.reserve(snodes.size());
                             for (const auto &sn : snodes) {

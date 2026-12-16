@@ -7857,8 +7857,17 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
         if (spill_retry_nir) ralloc_free(spill_retry_nir);
         if (w128_retry_nir) ralloc_free(w128_retry_nir);
         if (safe_delay_nir) ralloc_free(safe_delay_nir);
+        // Some iOS 18 compute kernels lose their exit in structured lowering.
+        // Retry that entry once with the original block dispatcher. Other entries
+        // keep the structured fast path, including concurrent compiler requests.
+        if (chip_id == NM_AIR_CHIP_ADRENO_725 && built.used_structured_cfg && !opts.force_flat_cfg) {
+            LoweringOptions flat = opts;
+            flat.force_flat_cfg = true;
+            return compile_air_entry_to_ir3(mesa_ir3_compiler, chip_id, mod, entry,
+                                            flat, mesa_ir3_safe_compiler);
+        }
         res.status = NM_AIR_ERR_IR3_COMPILE_FAILED;
-        res.error_detail = "ir3_shader_get_variant failed to emit Adreno 740 IR3 binary";
+        res.error_detail = "ir3_shader_get_variant failed to emit an Adreno IR3 binary";
         return res;
     }
 

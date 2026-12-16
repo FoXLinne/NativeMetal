@@ -45,6 +45,7 @@ struct NirBuildOutput {
     NmAirStatus status = NM_AIR_OK;
     std::string error_detail;
     nir_shader *nir = nullptr;
+    bool used_structured_cfg = false;
     LoweredReflectionMeta meta;
 };
 

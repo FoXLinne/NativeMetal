@@ -50,6 +50,7 @@ struct LoweringOptions {
     bool single_sample = false;
     bool tier2_argbuf = false;
     bool binning_pass = false;
+    bool force_flat_cfg = false; // Retry a rejected structured entry without changing process-wide options.
     bool capture_nir = false;
     bool capture_disasm = false;
     uint32_t raster_sample_count = 1u;
