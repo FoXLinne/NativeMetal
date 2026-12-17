@@ -40904,14 +40904,17 @@ static NSString *nm_v2_msl_compile_args(MTLCompileOptions *options,
         (extraArgs && [extraArgs containsString:@"_BUILDING_CORE_IMAGE_LIB_"]) ||
         (source && [source containsString:@"CIKernelMetalLib.h"]);
     if (needsCoreImageHeaders) {
-        static BOOL sHasCiHeaders = NO;
+        static NSString *sCiInclude = nil;
         static dispatch_once_t sCiOnce;
         dispatch_once(&sCiOnce, ^{
-            sHasCiHeaders = (access("/System/Library/Frameworks/CoreImage.framework/Versions/A/Headers/CIKernelMetalLib.h", R_OK) == 0);
+            // iOS ships a flat framework. macOS keeps the versioned layout.
+            if (access("/System/Library/Frameworks/CoreImage.framework/Headers/CIKernelMetalLib.h", R_OK) == 0) {
+                sCiInclude = @"-I/System/Library/Frameworks/CoreImage.framework/Headers";
+            } else if (access("/System/Library/Frameworks/CoreImage.framework/Versions/A/Headers/CIKernelMetalLib.h", R_OK) == 0) {
+                sCiInclude = @"-I/System/Library/Frameworks/CoreImage.framework/Versions/A/Headers";
+            }
         });
-        if (sHasCiHeaders) {
-            [args addObject:@"-I/System/Library/Frameworks/CoreImage.framework/Versions/A/Headers"];
-        }
+        if (sCiInclude) [args addObject:sCiInclude];
     }
     if (outCacheKeyArgs) {
         *outCacheKeyArgs = [args componentsJoinedByString:@" "];
