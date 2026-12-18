@@ -248,7 +248,8 @@ unsafe extern "C" {
         opcode_out: *mut u32,
     ) -> i32;
     fn nm_pm4_a740_last_error_detail() -> *const core::ffi::c_char;
-    fn nm_pm4_a740_compile_pso_draw_state(
+    fn nm_pm4_a740_compile_pso_draw_state_for_chip(
+        chip_id: u32,
         pl: *const native_metal_schema::NmRenderPipelinePayload,
         mrt_ext: *const native_metal_schema::NmRenderPipelineMrtExtPayload,
         link_ext: *const native_metal_schema::NmRenderPipelineLinkageExtPayload,
@@ -257,7 +258,8 @@ unsafe extern "C" {
         out_capacity_words: u32,
         out_word_count: *mut u32,
     ) -> i32;
-    fn nm_pm4_a740_compile_pso_draw_state_binning(
+    fn nm_pm4_a740_compile_pso_draw_state_binning_for_chip(
+        chip_id: u32,
         pl: *const native_metal_schema::NmRenderPipelinePayload,
         mrt_ext: *const native_metal_schema::NmRenderPipelineMrtExtPayload,
         link_ext: *const native_metal_schema::NmRenderPipelineLinkageExtPayload,
@@ -4331,7 +4333,8 @@ pub extern "C" fn nm_v2_compile_pso_draw_state(
         #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
         {
             let st = unsafe {
-                nm_pm4_a740_compile_pso_draw_state(
+                nm_pm4_a740_compile_pso_draw_state_for_chip(
+                    d.chip_id,
                     &pso_pl,
                     mrt_pl.as_ref().map_or(core::ptr::null(), |m| m as *const _),
                     link.as_ref().map_or(core::ptr::null(), |l| l as *const _),
@@ -4420,7 +4423,8 @@ pub extern "C" fn nm_v2_compile_pso_draw_state_binning(
         #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
         {
             let st = unsafe {
-                nm_pm4_a740_compile_pso_draw_state_binning(
+                nm_pm4_a740_compile_pso_draw_state_binning_for_chip(
+                    d.chip_id,
                     &pso_pl,
                     mrt_pl.as_ref().map_or(core::ptr::null(), |m| m as *const _),
                     link.as_ref().map_or(core::ptr::null(), |l| l as *const _),
