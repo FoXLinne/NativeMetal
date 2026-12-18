@@ -1431,14 +1431,15 @@ NmEmitStatus nm_a740_pack_sampler_descriptor(const NmA740SamplerDescParams *para
 
     const enum a6xx_tex_aniso aniso = map_aniso(params->max_anisotropy);
     const bool use_aniso = (aniso != A6XX_TEX_ANISO_1);
-    const enum a6xx_tex_filter mag =
-        (params->mag_filter == NM_A740_FILTER_LINEAR)
-            ? (use_aniso ? A6XX_TEX_ANISO : A6XX_TEX_LINEAR)
-            : A6XX_TEX_NEAREST;
-    const enum a6xx_tex_filter min =
-        (params->min_filter == NM_A740_FILTER_LINEAR)
-            ? (use_aniso ? A6XX_TEX_ANISO : A6XX_TEX_LINEAR)
-            : A6XX_TEX_NEAREST;
+    const auto filter = [use_aniso](uint32_t value) {
+        switch (value) {
+            case NM_A740_FILTER_CUBIC: return A6XX_TEX_CUBIC;
+            case NM_A740_FILTER_LINEAR: return use_aniso ? A6XX_TEX_ANISO : A6XX_TEX_LINEAR;
+            default: return A6XX_TEX_NEAREST;
+        }
+    };
+    const enum a6xx_tex_filter mag = filter(params->mag_filter);
+    const enum a6xx_tex_filter min = filter(params->min_filter);
     const bool mip_linear = (params->mip_filter == NM_A740_MIP_LINEAR);
     const bool mip_none = (params->mip_filter == NM_A740_MIP_NONE);
 

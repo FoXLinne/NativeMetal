@@ -44346,13 +44346,12 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
     sp.lod_max_clamp = 1000.0f;
     if (descriptor) {
         // MTLSamplerMinMagFilter has Nearest = 0 and Linear = 1; 2 is the SPI cubic filter.
-        if ((NSUInteger)descriptor.minFilter == 2u || (NSUInteger)descriptor.magFilter == 2u) {
-            NM_V2_NOTE_UNSUPPORTED("cubic filtering approximated by nearest");
-        }
-        sp.min_filter = (descriptor.minFilter == MTLSamplerMinMagFilterLinear)
-            ? NM_A740_FILTER_LINEAR : NM_A740_FILTER_NEAREST;
-        sp.mag_filter = (descriptor.magFilter == MTLSamplerMinMagFilterLinear)
-            ? NM_A740_FILTER_LINEAR : NM_A740_FILTER_NEAREST;
+        const auto filter = [](NSUInteger value) {
+            if (value == 2u) return NM_A740_FILTER_CUBIC;
+            return value == MTLSamplerMinMagFilterLinear ? NM_A740_FILTER_LINEAR : NM_A740_FILTER_NEAREST;
+        };
+        sp.min_filter = filter(descriptor.minFilter);
+        sp.mag_filter = filter(descriptor.magFilter);
         switch (descriptor.mipFilter) {
             case MTLSamplerMipFilterNearest: sp.mip_filter = NM_A740_MIP_NEAREST; break;
             case MTLSamplerMipFilterLinear:  sp.mip_filter = NM_A740_MIP_LINEAR; break;
