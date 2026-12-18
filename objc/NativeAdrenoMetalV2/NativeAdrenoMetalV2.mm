@@ -113,6 +113,9 @@ static inline kern_return_t mach_vm_region_recurse(vm_map_read_t target_task,
 #include <execinfo.h>
 #include <mach-o/dyld.h>
 #include <mach-o/getsect.h>
+#if __has_feature(ptrauth_calls)
+#include <ptrauth.h>
+#endif
 #include <objc/message.h>
 #include <objc/runtime.h>
 #include <os/lock.h>
@@ -36756,9 +36759,25 @@ static BOOL nm_v2_ios_family_supported(unsigned family, const void *callerAddres
     if (family != 3) return NO;
     // RenderBox selects tile operations on Apple3 on iOS. QuartzCore uses
     // the same family to select its unified-memory command buffer policy.
+    // Cache by the caller's instruction address, as in caihong. The low
+    // bits of an aligned arm64 return address hold the lookup result.
+#if __has_feature(ptrauth_calls)
+    callerAddress = ptrauth_strip(callerAddress, ptrauth_key_return_address);
+#endif
+    const uintptr_t pc = reinterpret_cast<uintptr_t>(callerAddress);
+    if (!pc || (pc & 3u)) return YES;
+    static std::atomic<uintptr_t> callers[256]{};
+    auto &entry = callers[((pc >> 2) ^ (pc >> 11)) & 255u];
+    const uintptr_t cached = entry.load(std::memory_order_relaxed);
+    if ((cached & ~uintptr_t(3)) == pc) return (cached & 1u) != 0;
     Dl_info caller{};
-    return !(dladdr(callerAddress, &caller) && caller.dli_fname &&
-             strstr(caller.dli_fname, "/RenderBox.framework/"));
+    if (!dladdr(callerAddress, &caller) || !caller.dli_fname) return YES;
+    const BOOL supported = !strstr(caller.dli_fname, "/RenderBox.framework/");
+    // Cache system frameworks only. Addresses in unloadable plug-ins can
+    // be reused for another image within the lifetime of the process.
+    if (!strncmp(caller.dli_fname, "/System/Library/", sizeof("/System/Library/") - 1))
+        entry.store(pc | (supported ? 1u : 2u), std::memory_order_relaxed);
+    return supported;
 }
 
 static BOOL nm_v2_ios_feature_set(id device, NSUInteger featureSet, const void *caller) {
