@@ -2021,7 +2021,8 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
         uint64_t sys_words;
         bool indirect, scissor, general_barrier, fb_before_barrier, has_pipe_bind;
     };
-    auto inspect_pass = [&](uint32_t begin, uint32_t limit, bool fused) -> PassFacts {
+    auto inspect_pass = [&](uint32_t begin, uint32_t limit, bool fused,
+                            const NmRenderPassBeginPayload &target) -> PassFacts {
         PassFacts f{};
         f.end = limit;
         f.last_work = begin;
@@ -2042,7 +2043,22 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                     pipe_fb = mask != 0;
                     continue;
                 }
-                case NM_CMD_SET_VIEWPORT_SCISSOR: f.scissor = true; continue;
+                case NM_CMD_SET_VIEWPORT_SCISSOR: {
+                    // Metal emits the default full-target scissor with the viewport.
+                    // It cannot eliminate any tiles from a filter pass.
+                    if (limits.chip_id != NM_ADRENO725_CHIP_ID ||
+                        c.payload_bytes != sizeof(NmViewportScissorPayload)) {
+                        f.scissor = true;
+                    } else if (!f.scissor) {
+                        NmViewportScissorPayload vp{};
+                        std::memcpy(&vp, batch_bytes + hdr.payload_offset + c.payload_offset, sizeof(vp));
+                        f.scissor = vp.viewport_index || vp.viewport_count > 1u ||
+                                    vp.scissor_x || vp.scissor_y ||
+                                    vp.scissor_w < target.render_width ||
+                                    vp.scissor_h < target.render_height;
+                    }
+                    continue;
+                }
                 case NM_CMD_BARRIER:
                     if (c.inline_args[0] == 1 && !c.inline_args[1]) ++f.fb_barriers;
                     else f.general_barrier = true;
@@ -3990,9 +4006,28 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                         return e && e[0] != '\0' && e[0] != '0';
                     }();
                     const bool preferGmem1x = limits.prefer_gmem_1x || envPreferGmemTiled1x;
-                    const PassFacts facts = inspect_pass(ci, hdr.command_count, false);
+                    const PassFacts facts = inspect_pass(ci, hdr.command_count, false, rp);
                     const uint32_t gmem_end_ci = facts.end;
                     uint64_t pending_fb_probe_sig = 0ULL;
+                    // Multiple backed color targets with in-place updates would
+                    // reload and store all attachments on every touched tile.
+                    // Use SYSMEM before recording the GMEM body. It installs
+                    // fetch descriptors and preserves raster order per draw.
+                    if (!preferGmem1x && limits.chip_id == NM_ADRENO725_CHIP_ID &&
+                        rp.render_mode == NM_RENDER_MODE_GMEM && rp.sample_count <= 1u &&
+                        rp.color_count > 1u && !rp.has_depth_stencil && rp.reserved <= 1u &&
+                        resolve_mask == 0u && facts.draws && can_fallback_to_sysmem(rp)) {
+                        unsigned active = 0;
+                        bool updates_color = false;
+                        for (uint32_t k = 0; k < rp.color_count; ++k) {
+                            const auto &att = rp.colors[k];
+                            if (att.pixel_format == NM_FMT_NONE) continue;
+                            ++active;
+                            if (att.load_action == NM_LOAD_ACTION_LOAD &&
+                                att.store_action == NM_STORE_ACTION_STORE) updates_color = true;
+                        }
+                        if (active > 1u && updates_color) rp.render_mode = NM_RENDER_MODE_SYSMEM;
+                    }
                     if (rp.render_mode == NM_RENDER_MODE_GMEM) {
                         // Phase 3 Layer 2/5/7: A740 GMEM Binning & Resolve multi-tile pass (1..8 MRTs,
                         // MSAA 2x/4x with BLIT_EVENT_STORE fast resolve OR Mesa store_cp_blit)!
@@ -5586,7 +5621,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                         // Distinguish general mid-pass barriers (memoryBarrierWithScope: /
                         // textureBarrier -> SYSMEM) from OPT-NM1 FB-fetch-only barriers
                         // (inline_args[0] == 1 -> stays in GMEM + IB2 via SB6_FS_TEX!).
-                        const auto merged = cur_end_ci == end_ci ? facts : inspect_pass(ci, cur_end_ci, true);
+                        const auto merged = cur_end_ci == end_ci ? facts : inspect_pass(ci, cur_end_ci, true, rp);
                         const bool has_general_midpass_barrier = merged.general_barrier;
                         const bool has_fb_fetch_barrier = merged.fb_barriers != 0;
                         const bool first_fb_draw_has_prior_barrier = !merged.fb_before_barrier;
