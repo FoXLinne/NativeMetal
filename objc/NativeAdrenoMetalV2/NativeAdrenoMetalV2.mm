@@ -459,32 +459,6 @@ static BOOL nm_v2_use_realtime_executors(void) {
     return (prog && (strcmp(prog, "WindowServer") == 0 || strcmp(prog, "backboardd") == 0 || strcmp(prog, "SpringBoard") == 0)) ? YES : NO;
 }
 
-// Adreno 725 (a7xx_gen1, ubwc_unorm_snorm_int_compatible=false) forbids UNORM<->UINT/SINT/SNORM
-// UBWC reinterpret views, but linear<->sRGB views on BGRA8/RGBA8 and RGBA16F backdrop blur targets
-// in iOS UI compositors (backboardd/SpringBoard/WindowServer) are hardware UBWC-compatible.
-static inline BOOL nm_v2_a725_ubwc_view_safe_compositor(MTLPixelFormat pixelFormat) {
-    static BOOL sIsUiCompositor = NO;
-    static dispatch_once_t onceToken;
-    dispatch_once(&onceToken, ^{
-        const char *prog = getprogname();
-        sIsUiCompositor = (prog != nullptr &&
-            (strcmp(prog, "WindowServer") == 0 ||
-             strcmp(prog, "backboardd") == 0 ||
-             strcmp(prog, "SpringBoard") == 0));
-    });
-    if (!sIsUiCompositor) return NO;
-    switch (pixelFormat) {
-        case MTLPixelFormatBGRA8Unorm:
-        case MTLPixelFormatBGRA8Unorm_sRGB:
-        case MTLPixelFormatRGBA8Unorm:
-        case MTLPixelFormatRGBA8Unorm_sRGB:
-        case MTLPixelFormatRGBA16Float:
-            return YES;
-        default:
-            return NO;
-    }
-}
-
 // Adreno 750 shares a single FIFO CP ring across WindowServer and background Metal compute apps
 // (e.g. llama.cpp flash-attention dispatches or heavy game shader/scene batches that can exceed 5s).
 // A premature fence-wait timeout marks direct IOSurface ranges permanently faulted for the lifetime
@@ -1134,14 +1108,14 @@ static inline BOOL nm_v2_disable_multi_draw(void) {
 
 // R7 Fix 1: Chip-aware single-sample MSAA lowering (2x/4x backing/PSOs/passes -> 1x).
 // Explicit NATIVE_METAL_SINGLE_SAMPLE ("0" -> NO, non-empty non-"0" -> YES) always wins.
-// Otherwise default YES on Adreno 740 (0x43050a01 / unknown) and NO on Adreno 750 (0x43051401),
-// where native 2x/4x MSAA, heap MSAA layouts, and MSAA texture copies preserve exact sample counts.
+// Preserve coverage and sample masks on A725 and A750. The precompiler
+// must choose the same sample semantics as the runtime.
 static inline BOOL nm_v2_single_sample_enabled(uint32_t chipId) {
     const char *env = getenv("NATIVE_METAL_SINGLE_SAMPLE");
     if (env != nullptr && env[0] != '\0') {
         return (strcmp(env, "0") != 0) ? YES : NO;
     }
-    return (chipId == NM_ADRENO750_CHIP_ID) ? NO : YES;
+    return (chipId == NM_ADRENO725_CHIP_ID || chipId == NM_ADRENO750_CHIP_ID) ? NO : YES;
 }
 static inline NSUInteger nm_v2_effective_sample_count(NSUInteger requested, uint32_t chipId) {
     const NSUInteger s = requested ? requested : 1;
@@ -16818,7 +16792,10 @@ static inline uint16_t nm_v2_heap_color_layout_for_desc(MTLTextureDescriptor *de
         const char *e = getenv("NATIVE_METAL_DISABLE_HEAP_CS_ONLY_UBWC");
         return (e && e[0] != '\0' && e[0] != '0') ? YES : NO;
     }();
-    if (sDisableHeapTiled || is3D || sampleCount != 1) {
+    // MSAA samples occupy a tiled pixel, even for small masks. Linear
+    // storage turns the four samples into four adjacent pixels on resolve.
+    if (sampleCount > 1) return NM_LAYOUT_TILED_6_3;
+    if (sDisableHeapTiled || is3D || nm_v2_has_16bit_tiled63_view_hazard(desc, fmt)) {
         return NM_LAYOUT_LINEAR;
     }
     const MTLTextureUsage usage = desc.usage;
@@ -16828,8 +16805,7 @@ static inline uint16_t nm_v2_heap_color_layout_for_desc(MTLTextureDescriptor *de
         (nm_v2_shared_rt_ubwc_allowed(chipId) && desc.storageMode == MTLStorageModeShared &&
          ((chipId == NM_ADRENO750_CHIP_ID) ? (isRt || isStorage) : isRt));
     const BOOL allowHeapUbwcView = chipId != NM_ADRENO725_CHIP_ID ||
-        !(usage & MTLTextureUsagePixelFormatView) ||
-        nm_v2_a725_ubwc_view_safe_compositor(desc.pixelFormat);
+        !(usage & MTLTextureUsagePixelFormatView);
     if (mips == 1 && slices == 1 &&
         (desc.textureType == MTLTextureType2D ||
          desc.textureType == MTLTextureType2DMultisample ||
@@ -17111,7 +17087,8 @@ static inline uint16_t nm_v2_heap_depth_layout_for_desc(MTLTextureDescriptor *de
             align = 4096ULL;
         }
     } else if (heapColorLayout == NM_LAYOUT_TILED_6_3) {
-        if (mips > 1 || slices > 1) {
+        if (sampleCount > 1 && (is3D || mips != 1)) return nil;
+        if (sampleCount == 1 && (mips > 1 || slices > 1)) {
             if (nm_v2_compute_tiled63_mip_layout((uint32_t)desc.width, (uint32_t)desc.height, fmt,
                                                  (uint32_t)mips, (uint32_t)slices, &mipLayout) != NM_V2_OK) {
                 return nil;
@@ -17125,7 +17102,7 @@ static inline uint16_t nm_v2_heap_depth_layout_for_desc(MTLTextureDescriptor *de
         } else {
             NmA740Tiled63Layout tiled{};
             if (nm_a740_compute_tiled63_layout((uint32_t)desc.width, (uint32_t)desc.height, fmt,
-                                               1u, 1u, &tiled) != NM_EMIT_OK) {
+                                               (uint32_t)sampleCount, (uint32_t)slices, &tiled) != NM_EMIT_OK) {
                 return nil;
             }
             layout = NM_LAYOUT_TILED_6_3;
@@ -36765,12 +36742,34 @@ static inline Class nm_v2_device_superclass(void) {
     if (st && st->_devInfo.chip_id == NM_ADRENO725_CHIP_ID) return @"Adreno725";
     return (st && st->_devInfo.chip_id == NM_ADRENO750_CHIP_ID) ? @"Adreno750" : @"Adreno740";
 }
+#if TARGET_OS_IPHONE
+static BOOL nm_v2_ios_family_supported(unsigned family, const void *callerAddress) {
+    if (family == 1 || family == 2) return YES;
+    if (family != 3) return NO;
+    // RenderBox selects tile operations on Apple3 on iOS. QuartzCore uses
+    // the same family to select its unified-memory command buffer policy.
+    Dl_info caller{};
+    return !(dladdr(callerAddress, &caller) && caller.dli_fname &&
+             strstr(caller.dli_fname, "/RenderBox.framework/"));
+}
+
+static BOOL nm_v2_ios_feature_set(id device, NSUInteger featureSet, const void *caller) {
+    // Legacy MTLFeatureSet IDs are interleaved by OS release.
+    static constexpr uint8_t families[] = {1, 2, 1, 2, 3, 1, 2, 3, 1, 2, 3, 4, 1, 2, 3, 4, 5};
+    return featureSet < sizeof(families) &&
+           nm_v2_ios_feature_sets_enabled(nm_v2_state_chip_id(nm_v2_state(device))) &&
+           nm_v2_ios_family_supported(families[featureSet], caller);
+}
+#endif
 - (BOOL)supportsFeatureSet:(NSUInteger)featureSet {
+#if TARGET_OS_IPHONE
+    return nm_v2_ios_feature_set(self, featureSet, __builtin_return_address(0));
+#else
     if (featureSet >= 10000 && featureSet <= 10005) {
         return YES;
     }
     // iOS GPUFamily 1..3 (enum 0..10 and 12..14; excludes 11/15/16 which require Apple tile
-    // shaders/imageblocks). Default YES on Adreno 750 and iOS/iPadOS; default NO on macOS
+    // shaders/imageblocks). Default YES on Adreno 750 and default NO on macOS
     // Adreno 740 (opt-in via NATIVE_METAL_DISABLE_IOS_FEATURE_SETS=0 or
     // NATIVE_METAL_ENABLE_IOS_FEATURE_SETS=1).
     if (nm_v2_ios_feature_sets_enabled(nm_v2_state_chip_id(nm_v2_state(self))) &&
@@ -36778,12 +36777,21 @@ static inline Class nm_v2_device_superclass(void) {
         return YES;
     }
     return NO;
+#endif
 }
 - (BOOL)deviceSupportsFeatureSet:(NSUInteger)featureSet {
+#if TARGET_OS_IPHONE
+    return nm_v2_ios_feature_set(self, featureSet, __builtin_return_address(0));
+#else
     return [self supportsFeatureSet:featureSet];
+#endif
 }
 - (BOOL)deviceOrFeatureProfileSupportsFeatureSet:(NSUInteger)featureSet {
+#if TARGET_OS_IPHONE
+    return nm_v2_ios_feature_set(self, featureSet, __builtin_return_address(0));
+#else
     return [self supportsFeatureSet:featureSet];
+#endif
 }
 - (BOOL)supportsSampleCount:(NSUInteger)sampleCount {
     return [self supportsTextureSampleCount:sampleCount];
@@ -37191,24 +37199,20 @@ static inline Class nm_v2_device_superclass(void) {
 #if TARGET_OS_IPHONE
         case MTLGPUFamilyApple1:
         case MTLGPUFamilyApple2:
-            return YES;
-        case MTLGPUFamilyApple3: {
-            Dl_info caller{};
-            if (dladdr(__builtin_return_address(0), &caller) && caller.dli_fname &&
-                strstr(caller.dli_fname, "/RenderBox.framework/") != nullptr) {
-                return NO;
-            }
-            return YES;
-        }
+        case MTLGPUFamilyApple3:
+            return nm_v2_ios_family_supported((unsigned)(gpuFamily - MTLGPUFamilyApple1 + 1),
+                                              __builtin_return_address(0));
 #endif
         case MTLGPUFamilyCommon1:
         case MTLGPUFamilyCommon2:
         case MTLGPUFamilyCommon3:
+#if !TARGET_OS_IPHONE
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
         case MTLGPUFamilyMac1:
 #pragma clang diagnostic pop
         case MTLGPUFamilyMac2:
+#endif
             return YES;
         case MTLGPUFamilyMetal3: {
             // OPD2404 / Adreno 750 verified baseline advertises Metal3 by default; allow opt-out via
@@ -37838,13 +37842,12 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
     // - Color Private/Memoryless 1x 2D textures (width >= 16, mips == 1, layers == 1) use UBWC 4.0
     //   when format supports UBWC unless NATIVE_METAL_DISABLE_UBWC=1.
     // Adreno 725 (a7xx_gen1, 0x07030002) has ubwc_unorm_snorm_int_compatible=false:
-    // avoid UBWC on color textures with arbitrary pixel-format views, except compositor
-    // linear<->sRGB/FP16 render targets which are hardware UBWC-compatible.
+    // A view can reinterpret even an RGBA8 compositor target as integer data.
+    // Use the same allocation rule for standalone textures and heap textures.
     const BOOL a725UbwcViewUnsafe =
         (st->_devInfo.chip_id == NM_ADRENO725_CHIP_ID) &&
         !isDepthStencil &&
-        ((desc.usage & MTLTextureUsagePixelFormatView) != 0) &&
-        !nm_v2_a725_ubwc_view_safe_compositor(desc.pixelFormat);
+        ((desc.usage & MTLTextureUsagePixelFormatView) != 0);
     static const BOOL sDisableSharedSrTiled = []() {
         const char *e = getenv("NATIVE_METAL_DISABLE_SHARED_SR_TILED");
         return (e && e[0] != '\0' && e[0] != '0') ? YES : NO;
@@ -38031,10 +38034,11 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
         }
     }
 
-    if (isDepthStencil) {
-        // D1-P0.3: Tiled 6_3 depth/stencil mip pyramids are not yet implemented; reject mips > 1 honestly.
+    // Adreno GMEM loads and resolves multisampled colors using tiled sample
+    // geometry. Pool these by the same pitch, layer and sample rules as depth.
+    if (isDepthStencil || sampleCount > 1) {
         if (mips > 1 || is3D) {
-            nm_v2_log_nil_tex("newTextureWithDescriptor:", "tiled63_depth_mips_unsupported", desc, fmt, 0);
+            nm_v2_log_nil_tex("newTextureWithDescriptor:", "tiled63_rt_mips_unsupported", desc, fmt, 0);
             return nil;
         }
         NmA740Tiled63Layout tiled{};
@@ -38080,7 +38084,7 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
                                               (uint32_t)desc.width, (uint32_t)desc.height,
                                               tiled.pixel_pitch, 0, texGpuMask, nullptr, &info);
                 if (arc != NM_V2_OK) {
-                    nm_v2_log_nil_tex("newTextureWithDescriptor:", "depth_alloc_err", desc, fmt, arc, st->_dev);
+                    nm_v2_log_nil_tex("newTextureWithDescriptor:", "tiled63_rt_alloc_err", desc, fmt, arc, st->_dev);
                     return nil;
                 }
             }
@@ -38127,42 +38131,8 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
                 ? info.size_bytes : tiled.total_bo_bytes;
         }
         nm_v2_init_swizzle_from_channels(desc.swizzle, tex->_swizzle);
-        nm_v2_log_tex_layout("st_depth", desc, fmt, NM_LAYOUT_TILED_6_3, tiled.total_bo_bytes);
+        nm_v2_log_tex_layout(isDepthStencil ? "st_depth" : "st_msaa", desc, fmt, NM_LAYOUT_TILED_6_3, tiled.total_bo_bytes);
         return tex;
-    }
-
-    // Adreno has no linear MSAA color layout: GMEM load/store blits interpret a TILE6_LINEAR
-    // MSAA buffer with the wrong sample geometry (2x2 sample quads read as pixels). Turnip always
-    // tiles MSAA color (tu_image.cc:669 default TILE6_3), so match it here.
-    if (sampleCount > 1 && !isDepthStencil && mips == 1 && layers == 1 && is2dOrMsaa &&
-        desc.width >= 16 && desc.height >= 16 && !nm_v2_is_bc_format(fmt)) {
-        NmA740Tiled63Layout tiled{};
-        const NmEmitStatus tst = nm_a740_compute_tiled63_layout((uint32_t)desc.width, (uint32_t)desc.height, fmt,
-                                                                (uint32_t)sampleCount, 1u, &tiled);
-        if (tst == NM_EMIT_OK) {
-            NmV2ResourceInfo info{};
-            const int32_t arc = nm_v2_resource_alloc_with_layout(st->_dev, NM_RES_TEXTURE_2D, tiled.total_bo_bytes, 4096,
-                                                                 fmt, NM_LAYOUT_TILED_6_3,
-                                                                 (uint32_t)desc.width, (uint32_t)desc.height,
-                                                                 tiled.pixel_pitch, 0, &info);
-            if (arc == NM_V2_OK) {
-                nm_v2_resource_set_sample_count(st->_dev, info.token_id, (uint32_t)sampleCount);
-                NMV2Texture *tex = [[NMV2Texture alloc] init];
-                tex->_device = (id<MTLDevice>)self;
-                tex->_backendBox = st->_backendBox;
-                tex->_res = info;
-                tex->_desc = [desc copy];
-                tex->_bytesPerRow = tiled.pixel_pitch;
-                tex->_bytesPerImage = (NSUInteger)tiled.layer_size;
-                tex->_layerSizeBytes = tiled.layer_size;
-                tex->_bufferOffset = 0;
-                tex->_nmPixelFormat = fmt;
-                tex->_layout = NM_LAYOUT_TILED_6_3;
-                tex->_hwSampleCount = (uint32_t)sampleCount;
-                nm_v2_init_swizzle_from_channels(desc.swizzle, tex->_swizzle);
-                return tex;
-            }
-        }
     }
 
     // Phase 3 Layer 6 + v264 + v298: Multi-mip and/or multi-slice (2DArray / Cube) color textures.
@@ -39908,7 +39878,8 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
             return MTLSizeAndAlign{ (NSUInteger)ubwc.total_bo_bytes, 4096u };
         }
     } else if (heapColorLayout == NM_LAYOUT_TILED_6_3) {
-        if (mips > 1 || slices > 1) {
+        if (sampleCount > 1 && (is3D || mips != 1)) return MTLSizeAndAlign{ 0, 4096u };
+        if (sampleCount == 1 && (mips > 1 || slices > 1)) {
             NmV2LinearMipLayout tml{};
             if (nm_v2_compute_tiled63_mip_layout((uint32_t)desc.width, (uint32_t)desc.height, fmt,
                                                  (uint32_t)mips, (uint32_t)slices, &tml) == NM_V2_OK) {
@@ -39918,9 +39889,10 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
         }
         NmA740Tiled63Layout tiled{};
         if (nm_a740_compute_tiled63_layout((uint32_t)desc.width, (uint32_t)desc.height, fmt,
-                                           (uint32_t)sampleCount, 1u, &tiled) == NM_EMIT_OK) {
+                                           (uint32_t)sampleCount, (uint32_t)slices, &tiled) == NM_EMIT_OK) {
             return MTLSizeAndAlign{ (NSUInteger)tiled.total_bo_bytes, 4096u };
         }
+        return MTLSizeAndAlign{ 0, 4096u };
     }
     if (sampleCount == 1 && !is3D && (mips > 1 || slices > 1)) {
         NmV2LinearMipLayout ml{};
