@@ -1123,7 +1123,7 @@ static inline NSUInteger nm_v2_effective_sample_count(NSUInteger requested, uint
 }
 
 // Default GPU priority pair (MTLGPUPriority numbering):
-//   0 = High (Ring 0), 1 = Normal (A740: Ring 0 under gpu-preempt=1, Ring 1 under gpu-preempt=2),
+//   0 = High (Ring 0), 1 = Normal (A725/A740: Ring 0 under gpu-preempt=1, Ring 1 under gpu-preempt=2),
 //   2 = Low (A750 client default: Ring 1), 3 = Disabled (background only, always Ring 1).
 static inline void nm_v2_default_gpu_priorities_for_chip(bool isCompositor,
                                                          uint32_t chipId,
@@ -1131,6 +1131,16 @@ static inline void nm_v2_default_gpu_priorities_for_chip(bool isCompositor,
                                                          uint32_t *outBg) {
     if (outFg) *outFg = isCompositor ? 0u : ((chipId == NM_ADRENO750_CHIP_ID) ? 2u : 1u);
     if (outBg) *outBg = isCompositor ? 0u : 3u;
+}
+static inline void nm_v2_process_gpu_priorities(uint32_t chipId, uint32_t *fg, uint32_t *bg) {
+    const char *prog = getprogname();
+    if (prog && strcmp(prog, "SpringBoard") == 0) {
+        *fg = 0u;
+        *bg = 2u;
+        return;
+    }
+    const bool compositor = prog && (strcmp(prog, "WindowServer") == 0 || strcmp(prog, "backboardd") == 0);
+    nm_v2_default_gpu_priorities_for_chip(compositor, chipId, fg, bg);
 }
 static inline void nm_v2_default_gpu_priorities(bool isCompositor,
                                                 uint32_t *outFg,
@@ -1587,23 +1597,12 @@ static inline BOOL nm_v2_compute_a740_pvtmem_layout(uint32_t rawBytes,
         _acceleratorPort = 0;
         return nil;
     }
-    // Chip-aware GPU priority defaults: compositor (WindowServer/backboardd) gets High
-    // (foreground=0, background=0 -> Ring 0), while normal client apps get Normal
-    // (A740: foreground=1, A750: foreground=2) and Disabled/background (background=3 -> Ring 1).
+    // Queue priority getters and the initial device policy must agree.
     NmV2DeviceInfo initInfo{};
     (void)nm_v2_device_get_info(_dev, &initInfo);
     const uint32_t chipId = initInfo.chip_id ? initInfo.chip_id : NM_ADRENO740_CHIP_ID;
-    const char *prog = getprogname();
-    const bool isCompositor =
-        (prog && (strcmp(prog, "WindowServer") == 0 || strcmp(prog, "backboardd") == 0));
-    const bool isSpringBoard = (prog && strcmp(prog, "SpringBoard") == 0);
     uint32_t fgPrio = 1u, bgPrio = 3u;
-    if (isSpringBoard) {
-        fgPrio = 0u;
-        bgPrio = 2u;
-    } else {
-        nm_v2_default_gpu_priorities_for_chip(isCompositor, chipId, &fgPrio, &bgPrio);
-    }
+    nm_v2_process_gpu_priorities(chipId, &fgPrio, &bgPrio);
     (void)nm_v2_device_set_priority(_dev, fgPrio, bgPrio);
     return self;
 }
@@ -40027,8 +40026,7 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
     }
     q->_maxCommandBufferCount = 64;
     uint32_t fgPrio = 1u, bgPrio = 3u;
-    nm_v2_default_gpu_priorities_for_chip(st && st->_useRealtimeExecutors,
-                                          nm_v2_state_chip_id(st), &fgPrio, &bgPrio);
+    nm_v2_process_gpu_priorities(nm_v2_state_chip_id(st), &fgPrio, &bgPrio);
     q->_gpuPriority = fgPrio;
     q->_bgPriority = bgPrio;
     return q;
