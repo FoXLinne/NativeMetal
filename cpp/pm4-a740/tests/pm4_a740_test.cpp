@@ -9033,6 +9033,39 @@ void test_nm04a_unaligned_gmem_preload_sds_and_no_reloc_tables(const char *rd_sd
                                                   sds_words, 512u, &sds_cnt) == NM_EMIT_OK);
         assert(sds_cnt >= 100u && sds_cnt <= 320u);
 
+        // A725 needs explicit linear pixel interpolation for faceness and fragcoord.
+        // Test the baked state used by CP_SET_DRAW_STATE, including face register zero.
+        for (uint32_t mode = 0; mode < 4; ++mode) {
+            NmRenderPipelineLinkageExtPayload link{};
+            link.layer_loc = link.viewport_loc = link.primid_loc = link.viewid_loc = 255;
+            link.fs_face_regid = (mode & 1) ? 0u : 0xfcu;
+            link.fs_fragcoord_compmask = (mode & 2) ? 3u : 0u;
+            link.fs_coord_xy_regid = (mode & 2) ? 2u : 0xfcu;
+            link.fs_sample_id_regid = link.fs_sample_mask_in_regid = 0xfcu;
+            link.fs_coord_zw_regid = link.fs_stencilref_regid = 0xfcu;
+            for (auto &ij : link.fs_ij_regid) ij = 0xfcu;
+
+            uint32_t legacy[512], legacy_count = 0;
+            assert(nm_pm4_a740_compile_pso_draw_state(&pso, nullptr, &link, nullptr,
+                                                       legacy, 512, &legacy_count) == NM_EMIT_OK);
+            for (uint32_t chip : {0u, NM_ADRENO725_CHIP_ID, NM_ADRENO740_CHIP_ID, NM_ADRENO750_CHIP_ID}) {
+                uint32_t words[512], count = 0;
+                assert(nm_pm4_a740_compile_pso_draw_state_for_chip(
+                    chip, &pso, nullptr, &link, nullptr, words, 512, &count) == NM_EMIT_OK);
+                const std::vector<uint32_t> state(words, words + count);
+                uint32_t gras = 0, rb = 0;
+                assert(last_reg_value(state, GRAS_CL_INTERP_CNTL(A7XX, .dword = 0).reg, &gras));
+                assert(last_reg_value(state, REG_A6XX_RB_INTERP_CNTL, &rb));
+                const bool need = chip == NM_ADRENO725_CHIP_ID && mode != 0;
+                assert(bool(gras & A6XX_GRAS_CL_INTERP_CNTL_IJ_LINEAR_PIXEL) == need);
+                assert(bool(rb & A6XX_RB_INTERP_CNTL_IJ_LINEAR_PIXEL) == need);
+                assert(bool(gras & A6XX_GRAS_CL_INTERP_CNTL_FACENESS) == bool(mode & 1));
+                if (chip == 0u || chip == NM_ADRENO740_CHIP_ID) {
+                    assert(count == legacy_count && !std::memcmp(words, legacy, count * sizeof(uint32_t)));
+                }
+            }
+        }
+
         // Verify ZERO forbidden/dynamic registers appear in the compiled SDS segment!
         auto sds_writes = extract_reg_writes(sds_words, sds_cnt);
         const uint32_t forbidden_regs[] = {
@@ -15676,6 +15709,14 @@ void test_vsc_binning_vs_only_earlypreamble_epilogue_and_fence() {
             assert(nm_pm4_a740_compile_pso_draw_state_binning(
                        &pso, nullptr, nullptr, nullptr, bin_sds, 256u, &bin_cnt) == NM_EMIT_OK);
             assert(bin_cnt > 0u && bin_cnt < 128u);
+            uint32_t chip_sds[256], chip_cnt = 0;
+            assert(nm_pm4_a740_compile_pso_draw_state_binning_for_chip(
+                       NM_ADRENO740_CHIP_ID, &pso, nullptr, nullptr, nullptr,
+                       chip_sds, 256u, &chip_cnt) == NM_EMIT_OK);
+            assert(chip_cnt == bin_cnt && !std::memcmp(chip_sds, bin_sds, bin_cnt * sizeof(uint32_t)));
+            assert(nm_pm4_a740_compile_pso_draw_state_binning_for_chip(
+                       NM_ADRENO725_CHIP_ID, &pso, nullptr, nullptr, nullptr,
+                       bin_sds, 256u, &bin_cnt) == NM_EMIT_OK);
             const uint32_t reg_prog0 = SP_REG_PROG_ID_0(A7XX, .dword = 0u).reg;
             bool saw_vs_base = false, saw_prog0 = false, saw_vfd1 = false;
             visit_reg_writes(bin_sds, bin_cnt, [&](uint32_t reg, uint32_t, size_t) {
