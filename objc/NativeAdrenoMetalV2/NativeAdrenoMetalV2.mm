@@ -8970,7 +8970,15 @@ nmv2_ios_root_unlocked:
             !_tier2TexHeap.cpu_ptr) {
             return NO;
         }
-        memset(_tier2TexHeap.cpu_ptr, 0, (size_t)texBytes);
+        // Fill all slots (especially permanently reserved slot 0) with a valid Mesa Turnip
+        // null texture descriptor (FMT6_8_8_8_8_UNORM + A6XX_TEX_BUFFER + SWIZ_ZERO x4,
+        // WIDTH=0/HEIGHT=0/BASE=0) so unbound/nil/retired slots never feed FMT6_NONE into TPL1.
+        uint32_t nullTex[16]{};
+        (void)nm_a740_pack_null_texture_descriptor(nullTex);
+        uint8_t *texBase = (uint8_t *)_tier2TexHeap.cpu_ptr;
+        for (uint32_t s = 0u; s < kTier2MaxTexSlots; ++s) {
+            memcpy(texBase + (uint64_t)s * 64ULL, nullTex, 64u);
+        }
         _tier2TexNextSlot = 1u;
         nm_v2_resource_mark_cpu_written(_dev, _tier2TexHeap.token_id, _tier2TexHeap.token_generation,
                                         _tier2TexHeap.token_kind, _tier2TexHeap.token_flags);
@@ -8982,7 +8990,15 @@ nmv2_ios_root_unlocked:
             !_tier2SmpHeap.cpu_ptr) {
             return NO;
         }
-        memset(_tier2SmpHeap.cpu_ptr, 0, (size_t)smpBytes);
+        // Fill all sampler slots (especially reserved slot 0) with a valid default A740 sampler
+        // descriptor (NEAREST, CLAMP_TO_EDGE, FASTBORDERCOLOREN 0_0_0_0).
+        uint32_t nullSmp[16]{};
+        const NmA740SamplerDescParams nullSmpParams{};
+        (void)nm_a740_pack_sampler_descriptor(&nullSmpParams, nullSmp);
+        uint8_t *smpBase = (uint8_t *)_tier2SmpHeap.cpu_ptr;
+        for (uint32_t s = 0u; s < kTier2MaxSmpSlots; ++s) {
+            memcpy(smpBase + (uint64_t)s * 64ULL, nullSmp, 64u);
+        }
         _tier2SmpNextSlot = 1u;
         nm_v2_resource_mark_cpu_written(_dev, _tier2SmpHeap.token_id, _tier2SmpHeap.token_generation,
                                         _tier2SmpHeap.token_kind, _tier2SmpHeap.token_flags);
@@ -8995,21 +9011,42 @@ nmv2_ios_root_unlocked:
     if (_tier2TexRetireQueue.empty() && _tier2SmpRetireQueue.empty()) return;
     uint64_t submitted = 0ULL, completed = 0ULL;
     if (nm_v2_device_fence_state(_dev, &submitted, &completed) != NM_V2_OK) return;
+    BOOL texReset = NO;
+    uint32_t nullTex[16]{};
+    if (!_tier2TexRetireQueue.empty()) {
+        (void)nm_a740_pack_null_texture_descriptor(nullTex);
+    }
     while (!_tier2TexRetireQueue.empty() && _tier2TexRetireQueue.front().first <= completed) {
         const uint32_t s = _tier2TexRetireQueue.front().second;
         _tier2TexRetireQueue.pop_front();
         if (_tier2TexHeap.token_id != 0 && _tier2TexHeap.cpu_ptr && s > 0u && s < 65536u) {
-            memset((uint8_t *)_tier2TexHeap.cpu_ptr + (uint64_t)s * 64ULL, 0, 64u);
+            memcpy((uint8_t *)_tier2TexHeap.cpu_ptr + (uint64_t)s * 64ULL, nullTex, 64u);
+            texReset = YES;
             _tier2TexFreeSlots.push_back(s);
         }
+    }
+    if (texReset) {
+        nm_v2_resource_mark_cpu_written(_dev, _tier2TexHeap.token_id, _tier2TexHeap.token_generation,
+                                        _tier2TexHeap.token_kind, _tier2TexHeap.token_flags);
+    }
+    BOOL smpReset = NO;
+    uint32_t nullSmp[16]{};
+    if (!_tier2SmpRetireQueue.empty()) {
+        const NmA740SamplerDescParams nullSmpParams{};
+        (void)nm_a740_pack_sampler_descriptor(&nullSmpParams, nullSmp);
     }
     while (!_tier2SmpRetireQueue.empty() && _tier2SmpRetireQueue.front().first <= completed) {
         const uint32_t s = _tier2SmpRetireQueue.front().second;
         _tier2SmpRetireQueue.pop_front();
         if (_tier2SmpHeap.token_id != 0 && _tier2SmpHeap.cpu_ptr && s > 0u && s < 4096u) {
-            memset((uint8_t *)_tier2SmpHeap.cpu_ptr + (uint64_t)s * 64ULL, 0, 64u);
+            memcpy((uint8_t *)_tier2SmpHeap.cpu_ptr + (uint64_t)s * 64ULL, nullSmp, 64u);
+            smpReset = YES;
             _tier2SmpFreeSlots.push_back(s);
         }
+    }
+    if (smpReset) {
+        nm_v2_resource_mark_cpu_written(_dev, _tier2SmpHeap.token_id, _tier2SmpHeap.token_generation,
+                                        _tier2SmpHeap.token_kind, _tier2SmpHeap.token_flags);
     }
 }
 - (uint32_t)_allocTier2TexSlotWithDwords:(const uint32_t[16])dwords {
@@ -9044,7 +9081,11 @@ nmv2_ios_root_unlocked:
             if (hasFence && submitted > completed) {
                 _tier2TexRetireQueue.push_back({submitted, slot});
             } else {
-                memset((uint8_t *)_tier2TexHeap.cpu_ptr + (uint64_t)slot * 64ULL, 0, 64u);
+                uint32_t nullTex[16]{};
+                (void)nm_a740_pack_null_texture_descriptor(nullTex);
+                memcpy((uint8_t *)_tier2TexHeap.cpu_ptr + (uint64_t)slot * 64ULL, nullTex, 64u);
+                nm_v2_resource_mark_cpu_written(_dev, _tier2TexHeap.token_id, _tier2TexHeap.token_generation,
+                                                _tier2TexHeap.token_kind, _tier2TexHeap.token_flags);
                 _tier2TexFreeSlots.push_back(slot);
             }
         }
@@ -9082,7 +9123,12 @@ nmv2_ios_root_unlocked:
             if (hasFence && submitted > completed) {
                 _tier2SmpRetireQueue.push_back({submitted, slot});
             } else {
-                memset((uint8_t *)_tier2SmpHeap.cpu_ptr + (uint64_t)slot * 64ULL, 0, 64u);
+                uint32_t nullSmp[16]{};
+                const NmA740SamplerDescParams nullSmpParams{};
+                (void)nm_a740_pack_sampler_descriptor(&nullSmpParams, nullSmp);
+                memcpy((uint8_t *)_tier2SmpHeap.cpu_ptr + (uint64_t)slot * 64ULL, nullSmp, 64u);
+                nm_v2_resource_mark_cpu_written(_dev, _tier2SmpHeap.token_id, _tier2SmpHeap.token_generation,
+                                                _tier2SmpHeap.token_kind, _tier2SmpHeap.token_flags);
                 _tier2SmpFreeSlots.push_back(slot);
             }
         }
@@ -11803,6 +11849,11 @@ struct NMV2RenderSlotTable {
     uint32_t _drawsAtCommit;
     uint32_t _dispatchesAtCommit;
     BOOL _inRenderPass; // #510: YES while inside an active NMV2RenderCommandEncoder
+    std::atomic<uint32_t> _activeEncoderTotalAtomic;
+    uint32_t _activeRenderEncCount;
+    uint32_t _activeParallelEncCount;
+    BOOL _activeEncoderOwnerValid;
+    pthread_t _activeEncoderOwnerThread;
     NMV2TransientBO *_gpuUboStageBo; // v410: 64B-bumped GPU-only staging BO for unaligned coherent UBOs
     uint64_t _gpuUboStageOff;
     uint32_t _gpuUboStageCacheCount; // v410: per-render-pass dedup of pre-pass CP_MEMCPY UBO slices
@@ -12777,8 +12828,8 @@ static NSData *nm_v2_wrap_air_bitcode_as_mtlb(const uint8_t *bcBytes,
     uint8_t mtype = 0u;
     if (!nm_v2_mtlb_fn_type(fnType, &mtype)) return nil;
     const char *nameUtf8 = (fnName.length > 0u) ? fnName.UTF8String : "__main";
-    const size_t nameLen = strnlen(nameUtf8, 4096u);
-    if (nameLen == 0u || nameLen >= 4096u) return nil;
+    const size_t nameLen = strnlen(nameUtf8, 65535u);
+    if (nameLen == 0u || nameLen >= 65535u) return nil;
 
     auto pushLe16 = [](std::vector<uint8_t> &v, uint16_t x) {
         v.push_back((uint8_t)(x & 0xFFu));
@@ -14399,7 +14450,10 @@ static void nm_v2_buffer_register_child_view(NMV2Buffer *buf, uint64_t viewTok) 
     NMV2_LOCK_RAW(_purgeLock) { return _backingPurged ? 0ULL : _res.gpu_va; }
 }
 - (uint64_t)gpuHandle {
-    NMV2_LOCK_RAW(_purgeLock) { return _backingPurged ? 0ULL : _res.gpu_va; }
+    NMV2_LOCK_RAW(_purgeLock) {
+        if (_backingPurged) return 0ULL;
+    }
+    return [self gpuResourceID]._impl;
 }
 - (MTLResourceID)gpuResourceID {
     uint32_t slot = __atomic_load_n(&_tier2TexSlot, __ATOMIC_ACQUIRE);
@@ -16874,9 +16928,9 @@ static inline uint16_t nm_v2_heap_color_layout_for_desc(MTLTextureDescriptor *de
         const char *e = getenv("NATIVE_METAL_DISABLE_HEAP_STORAGE_UBWC");
         return (e && e[0] != '\0' && e[0] != '0') ? YES : NO;
     }();
-    static const BOOL sDisableHeapCsOnlyUbwc = []() {
+    static const BOOL allowHeapCsOnlyUbwc = []() {
         const char *e = getenv("NATIVE_METAL_DISABLE_HEAP_CS_ONLY_UBWC");
-        return (e && e[0] != '\0' && e[0] != '0') ? YES : NO;
+        return (e && e[0] == '0' && e[1] == '\0') ? YES : NO;
     }();
     // MSAA samples occupy a tiled pixel, even for small masks. Linear
     // storage turns the four samples into four adjacent pixels on resolve.
@@ -16919,7 +16973,7 @@ static inline uint16_t nm_v2_heap_color_layout_for_desc(MTLTextureDescriptor *de
         const BOOL wantUbwc =
             allowHeapUbwcView && !sDisableHeapUbwc && !isSmallHeapRt &&
             ((isRt && (!isStorage || !sDisableHeapStorageUbwc)) ||
-             (!isRt && isStorage && !sDisableHeapCsOnlyUbwc && !isSmallCsOnly));
+             (!isRt && isStorage && allowHeapCsOnlyUbwc && !isSmallCsOnly));
         if (wantUbwc) {
             NmA740Ubwc4Layout ubwc{};
             if (nm_a740_compute_ubwc4_layout((uint32_t)desc.width, (uint32_t)desc.height,
@@ -16948,7 +17002,7 @@ static inline uint16_t nm_v2_heap_color_layout_for_desc(MTLTextureDescriptor *de
         nm_v2_is_bc_format(fmt) == 0u &&
         !nm_v2_has_16bit_tiled63_view_hazard(desc, fmt) &&
         ((isRt && (!isStorage || !sDisableHeapStorageUbwc)) ||
-         (!isRt && isStorage && !sDisableHeapCsOnlyUbwc && !isSmallCsOnlyMip))) {
+         (!isRt && isStorage && allowHeapCsOnlyUbwc && !isSmallCsOnlyMip))) {
         NmA740Ubwc4MipLayout ubwcMip{};
         if (nm_a740_compute_ubwc4_mip_layout((uint32_t)desc.width, (uint32_t)desc.height,
                                              fmt, 1u, (uint32_t)mips, (uint32_t)slices,
@@ -25979,7 +26033,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
                            (const uint8_t *)tpSt->_tier2TexHeap.cpu_ptr + (uint64_t)texSlot * 64ULL,
                            NM_A740_BINDLESS_DESC_BYTES);
                 } else {
-                    memset(dstDesc, 0, NM_A740_BINDLESS_DESC_BYTES);
+                    (void)nm_a740_pack_null_texture_descriptor(dstDesc);
                 }
                 continue;
             }
@@ -25991,8 +26045,13 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
                            (const uint8_t *)tpSt->_tier2SmpHeap.cpu_ptr + (uint64_t)smpSlot * 64ULL,
                            NM_A740_BINDLESS_DESC_BYTES);
                 } else {
-                    memset(dstDesc, 0, NM_A740_BINDLESS_DESC_BYTES);
+                    const NmA740SamplerDescParams nullSmpParams{};
+                    (void)nm_a740_pack_sampler_descriptor(&nullSmpParams, dstDesc);
                 }
+                continue;
+            }
+            if (va == 0ULL) {
+                memset(dstDesc, 0, NM_A740_BINDLESS_DESC_BYTES);
                 continue;
             }
             const NMV2LiveBufLookup &live = lookupLiveBuffer(va);
@@ -26175,7 +26234,71 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
         }
     }
 }
+- (void)_beginActiveRenderEncoder {
+    if (!_waitCond) {
+        _activeEncoderTotalAtomic.fetch_add(1u, std::memory_order_acq_rel);
+        return;
+    }
+    [_waitCond lock];
+    _activeRenderEncCount += 1u;
+    if (_activeParallelEncCount == 0u) {
+        _activeEncoderOwnerThread = pthread_self();
+        _activeEncoderOwnerValid = YES;
+    }
+    _activeEncoderTotalAtomic.store(_activeRenderEncCount + _activeParallelEncCount, std::memory_order_release);
+    [_waitCond unlock];
+}
+- (void)_endActiveRenderEncoder {
+    if (!_waitCond) {
+        _activeEncoderTotalAtomic.fetch_sub(1u, std::memory_order_acq_rel);
+        return;
+    }
+    [_waitCond lock];
+    if (_activeRenderEncCount > 0u) _activeRenderEncCount -= 1u;
+    if (_activeRenderEncCount == 0u) _activeEncoderOwnerValid = NO;
+    const uint32_t total = _activeRenderEncCount + _activeParallelEncCount;
+    _activeEncoderTotalAtomic.store(total, std::memory_order_release);
+    if (total == 0u) [_waitCond broadcast];
+    [_waitCond unlock];
+}
+- (void)_beginActiveParallelEncoder {
+    if (!_waitCond) {
+        _activeEncoderTotalAtomic.fetch_add(1u, std::memory_order_acq_rel);
+        return;
+    }
+    [_waitCond lock];
+    _activeParallelEncCount += 1u;
+    _activeEncoderTotalAtomic.store(_activeRenderEncCount + _activeParallelEncCount, std::memory_order_release);
+    [_waitCond unlock];
+}
+- (void)_endActiveParallelEncoder {
+    if (!_waitCond) {
+        _activeEncoderTotalAtomic.fetch_sub(1u, std::memory_order_acq_rel);
+        return;
+    }
+    [_waitCond lock];
+    if (_activeParallelEncCount > 0u) _activeParallelEncCount -= 1u;
+    const uint32_t total = _activeRenderEncCount + _activeParallelEncCount;
+    _activeEncoderTotalAtomic.store(total, std::memory_order_release);
+    if (total == 0u) [_waitCond broadcast];
+    [_waitCond unlock];
+}
+- (void)_waitForActiveEncodersBeforeCommit {
+    if (__builtin_expect(_activeEncoderTotalAtomic.load(std::memory_order_acquire) == 0u, 1)) return;
+    if (!_waitCond) return;
+    NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:0.25];
+    [_waitCond lock];
+    while (_activeRenderEncCount > 0u || _activeParallelEncCount > 0u) {
+        if (_activeParallelEncCount == 0u && _activeEncoderOwnerValid &&
+            pthread_equal(_activeEncoderOwnerThread, pthread_self())) {
+            break;
+        }
+        if (![_waitCond waitUntilDate:deadline]) break;
+    }
+    [_waitCond unlock];
+}
 - (void)commit {
+    [self _waitForActiveEncodersBeforeCommit];
     if (_queue) {
         static dispatch_once_t inlineCommitOnce;
         static BOOL inlineCommitEnabled = YES;
@@ -26323,6 +26446,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
     [self commit];
 }
 - (BOOL)commitAndWaitUntilSubmitted {
+    [self _waitForActiveEncodersBeforeCommit];
     static const BOOL sWsSyncCaw = []() -> BOOL {
         const char *e1 = getenv("NM_V2_WS_SYNC_CAW");
         const char *e2 = getenv("NM_V2_WS_INLINE_COMMIT");
@@ -26630,6 +26754,7 @@ static inline BOOL nm_v2_concurrent_cs_enabled(void) {
     penc->_descriptor = [desc copy];
     penc->_subEncoders = [[NSMutableArray alloc] init];
     penc->_ended = NO;
+    [self _beginActiveParallelEncoder];
     return (id<MTLParallelRenderCommandEncoder>)penc;
 }
 - (id<MTLParallelRenderCommandEncoder>)sampledParallelRenderCommandEncoderWithDescriptor:(MTLRenderPassDescriptor *)descriptor
@@ -28039,6 +28164,7 @@ static void nm_v2_try_promote_ws_ubwc_texture(NMV2Texture *tex, uint64_t cbKey, 
     }
     _hasGpuCommands = YES;
     _inRenderPass = YES;
+    [self _beginActiveRenderEncoder];
     _gpuUboStageCacheCount = 0u;
 
     NMV2RenderCommandEncoder *enc = [[NMV2RenderCommandEncoder alloc] init];
@@ -35991,6 +36117,7 @@ regularIndexed:
     memset(_useMemo, 0, sizeof(_useMemo));
     if (_cmdBuf) {
         _cmdBuf->_inRenderPass = NO;
+        [_cmdBuf _endActiveRenderEncoder];
     }
     const uint32_t pendingCopyCount = _singleSampleResolveCount;
     _singleSampleResolveCount = 0u;
@@ -36821,7 +36948,14 @@ controlPointIndexBufferOffset:(NSUInteger)controlPointIndexBufferOffset
         desc = _descriptor;
         cb = _cmdBuf;
     }
-    if (!cb || !desc) return;
+    if (!cb || !desc) {
+        if (cb) [cb _endActiveParallelEncoder];
+        return;
+    }
+    struct ParallelEncGuard {
+        NMV2CommandBuffer *cb;
+        ~ParallelEncGuard() { [cb _endActiveParallelEncoder]; }
+    } guard{cb};
     NMV2RenderCommandEncoder *realEnc = (NMV2RenderCommandEncoder *)[cb renderCommandEncoderWithDescriptor:desc];
     if (!realEnc) return;
     NSUInteger idx = 0;
@@ -40416,6 +40550,7 @@ static NSData *nm_v2_extract_air_mtlb_data(const uint8_t *bytes, size_t len, NSD
     lib->_functions = [[NSMutableDictionary alloc] initWithCapacity:count];
     lib->_externFunctionNames = [[NSMutableArray alloc] init];
     for (uint32_t i = 0; i < count; ++i) {
+        if (!funcs[i].name || !funcs[i].name[0]) continue;
         NSString *fnName = [NSString stringWithUTF8String:funcs[i].name];
         if (!fnName || fnName.length == 0) continue;
         NMV2Function *fn = [[NMV2Function alloc] init];
