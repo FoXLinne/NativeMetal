@@ -11347,6 +11347,19 @@ NmEmitStatus nm_pm4_a740_compile_pso_draw_state(
     uint32_t *out_words,
     uint32_t out_capacity_words,
     uint32_t *out_word_count) {
+    return nm_pm4_a740_compile_pso_draw_state_for_chip(
+        NM_ADRENO740_CHIP_ID, pl, mrt_ext, link_ext, ext2, out_words, out_capacity_words, out_word_count);
+}
+
+NmEmitStatus nm_pm4_a740_compile_pso_draw_state_for_chip(
+    uint32_t chip_id,
+    const NmRenderPipelinePayload *pl,
+    const NmRenderPipelineMrtExtPayload *mrt_ext,
+    const NmRenderPipelineLinkageExtPayload *link_ext,
+    const NmRenderPipelineExt2Payload *ext2,
+    uint32_t *out_words,
+    uint32_t out_capacity_words,
+    uint32_t *out_word_count) {
     if (!pl || !out_words || !out_word_count) {
         return NM_EMIT_ERR_INVALID_ARGUMENT;
     }
@@ -11355,6 +11368,7 @@ NmEmitStatus nm_pm4_a740_compile_pso_draw_state(
     try {
 #endif
         nm::pm4::IbLimits lim{};
+        if (chip_id != 0u) lim.chip_id = chip_id;
         lim.max_segments = 1;
         lim.emit_ib1_preamble = false;
         lim.max_dwords_per_ib = 1024u;
@@ -11394,6 +11408,19 @@ NmEmitStatus nm_pm4_a740_compile_pso_draw_state_binning(
     uint32_t *out_words,
     uint32_t out_capacity_words,
     uint32_t *out_word_count) {
+    return nm_pm4_a740_compile_pso_draw_state_binning_for_chip(
+        NM_ADRENO740_CHIP_ID, pl, mrt_ext, link_ext, ext2, out_words, out_capacity_words, out_word_count);
+}
+
+NmEmitStatus nm_pm4_a740_compile_pso_draw_state_binning_for_chip(
+    uint32_t chip_id,
+    const NmRenderPipelinePayload *pl,
+    const NmRenderPipelineMrtExtPayload *mrt_ext,
+    const NmRenderPipelineLinkageExtPayload *link_ext,
+    const NmRenderPipelineExt2Payload *ext2,
+    uint32_t *out_words,
+    uint32_t out_capacity_words,
+    uint32_t *out_word_count) {
     if (!pl || !out_words || !out_word_count) {
         return NM_EMIT_ERR_INVALID_ARGUMENT;
     }
@@ -11402,6 +11429,7 @@ NmEmitStatus nm_pm4_a740_compile_pso_draw_state_binning(
     try {
 #endif
         nm::pm4::IbLimits lim{};
+        if (chip_id != 0u) lim.chip_id = chip_id;
         lim.max_segments = 1;
         lim.emit_ib1_preamble = false;
         lim.max_dwords_per_ib = 1024u;
