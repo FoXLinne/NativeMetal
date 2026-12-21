@@ -10100,6 +10100,9 @@ fn batch_commit_impl(
             let Ok(mut p) = b.plan.lock() else {
                 return NM_V2_ERR_FAULT;
             };
+            if p.active_pass_id() != 0 {
+                return NM_V2_ERR_PLAN;
+            }
             core::mem::replace(&mut *p, replacement)
         };
 
@@ -18221,6 +18224,8 @@ mod tests {
         rp.colors[0].token_flags = rt.token_flags;
         assert_eq!(nm_v2_batch_begin_render_pass_mrt_ex(open_pass, &rp, core::ptr::null(), 0, 0), NM_V2_OK);
         assert_eq!(nm_v2_batch_commit(dev, open_pass, &mut fence), NM_V2_ERR_PLAN);
+        assert_eq!(nm_v2_batch_end_render_pass(open_pass), NM_V2_OK);
+        assert_eq!(nm_v2_batch_commit(dev, open_pass, &mut fence), NM_V2_OK);
         nm_v2_batch_destroy(open_pass);
         assert_eq!(pool_len(dev), 1);
         assert_eq!(nm_v2_device_purge_pools(dev), NM_V2_OK);
