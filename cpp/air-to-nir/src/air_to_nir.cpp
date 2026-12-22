@@ -5497,11 +5497,19 @@ private:
         if (ptr.kind == PtrKind::GlobalAddr) {
             nir_def *addr = effective_global_va(ptr);
             const uint32_t elem_bytes = std::max(1u, load_bs / 8u);
+            const bool is_ro_direct_ga =
+                !ptr.is_promoted_tp_argbuf && ptr.metal_index < 31u &&
+                ((opts_.global_addr_buffer_mask & (1u << ptr.metal_index)) != 0u) &&
+                (!(ptr.access & NM_AIR_ACCESS_WRITE)) &&
+                (!module_has_device_writes_ ||
+                 ((cfg_ro_direct_dev_mask_ & (1u << ptr.metal_index)) != 0u));
             const enum gl_access_qualifier gacc = atomic_access
                 ? static_cast<enum gl_access_qualifier>(ACCESS_COHERENT | ACCESS_VOLATILE)
-                : ((ptr.is_constant_space || !(ptr.access & NM_AIR_ACCESS_WRITE))
-                    ? ACCESS_NON_WRITEABLE
-                    : static_cast<enum gl_access_qualifier>(0));
+                : (is_ro_direct_ga
+                    ? static_cast<enum gl_access_qualifier>(ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER)
+                    : ((ptr.is_constant_space || !(ptr.access & NM_AIR_ACCESS_WRITE))
+                        ? ACCESS_NON_WRITEABLE
+                        : static_cast<enum gl_access_qualifier>(0)));
             nir_def *v = nullptr;
             if (nc <= 4u) {
                 struct _nir_load_global_indices gidx{};
