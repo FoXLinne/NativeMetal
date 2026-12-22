@@ -290,6 +290,14 @@ bool write_all(int fd, const uint8_t *buf, size_t len) {
     return true;
 }
 
+#if !(defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE)
+std::atomic<bool> g_fsync_sandbox_denied{false};
+
+bool is_nonfatal_fsync_errno(int err) {
+    return err == EPERM || err == EACCES || err == EINVAL || err == ENOTSUP || err == EROFS;
+}
+#endif
+
 bool fsync_fd(int fd) {
 #if defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE
     // iOS sandbox profiles (e.g. com.apple.WebKit.GPU) deny F_FULLFSYNC (fcntl 51) and fsync (95),
@@ -298,11 +306,26 @@ bool fsync_fd(int fd) {
     (void)fd;
     return true;
 #else
+    if (g_fsync_sandbox_denied.load(std::memory_order_relaxed)) {
+        return true;
+    }
 #ifdef F_FULLFSYNC
     if (::fcntl(fd, F_FULLFSYNC) == 0) return true;
+    const int full_err = errno;
+    if (full_err == EPERM || full_err == EACCES) {
+        g_fsync_sandbox_denied.store(true, std::memory_order_relaxed);
+        return true;
+    }
 #endif
     if (::fsync(fd) == 0) return true;
-    return errno == EPERM || errno == EACCES || errno == ENOTSUP;
+    const int sync_err = errno;
+    if (is_nonfatal_fsync_errno(sync_err)) {
+        if (sync_err == EPERM || sync_err == EACCES) {
+            g_fsync_sandbox_denied.store(true, std::memory_order_relaxed);
+        }
+        return true;
+    }
+    return false;
 #endif
 }
 
@@ -996,11 +1019,15 @@ NmAirCacheStatus nm_air_cache_store(const char *cache_dir,
     }
 
 #if !(defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE)
-    // Best-effort parent directory fsync for crash durability
-    const int dfd = ::open(sub.c_str(), O_RDONLY);
-    if (dfd >= 0) {
-        (void)::fsync(dfd);
-        (void)::close(dfd);
+    // Best-effort parent directory fsync for crash durability (skip when sandbox denies fsync)
+    if (!g_fsync_sandbox_denied.load(std::memory_order_relaxed)) {
+        const int dfd = ::open(sub.c_str(), O_RDONLY);
+        if (dfd >= 0) {
+            if (::fsync(dfd) != 0 && (errno == EPERM || errno == EACCES)) {
+                g_fsync_sandbox_denied.store(true, std::memory_order_relaxed);
+            }
+            (void)::close(dfd);
+        }
     }
 #endif
     return NM_AIR_CACHE_STORED;
