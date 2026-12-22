@@ -68,6 +68,10 @@ pub mod params_flags {
     /// `BO_MAP` accepts `reserved = map_flag::AUTO_UNCACHED`: if imported BO is kernel-verified
     /// `ownerUncached`, maps RW non-coherent (`wb=0, sh=2`) and sets bit 0 of `reply.iova`; else maps normally.
     pub const IMPORT_AUTO_UNCACHED: u32 = 512;
+    /// 2-bit DPU UBWC 4.0 direct-scanout mode (0=unset/off, 1=apps, 2=all) advertised via
+    /// `NativeAdreno` IOKit `QUERY` so sandboxed iOS clients do not rely on custom `hw.*` sysctls.
+    pub const DPU_UBWC_MODE_SHIFT: u32 = 10;
+    pub const DPU_UBWC_MODE_MASK: u32 = 3;
 }
 
 pub mod manifest_flags {

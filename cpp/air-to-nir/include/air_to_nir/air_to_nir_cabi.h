@@ -15,8 +15,9 @@ extern "C" {
 #define NM_AIR_CHIP_ADRENO_725      UINT32_C(0x07030002)
 #define NM_AIR_CHIP_ADRENO_740      UINT32_C(0x43050a01)
 #define NM_AIR_CHIP_ADRENO_750      UINT32_C(0x43051401)
-#define NM_AIR_CABI_VERSION         UINT32_C(5) /* v5: NmAirFuncConstValue 32-byte data[32] for 64-bit/bfloat FCs */
+#define NM_AIR_CABI_VERSION         UINT32_C(6) /* v6: runtime UBO integer-divisor specialization + global_addr_buffer_mask + is_constant_buffer */
 #define NM_AIR_MAX_SAMPLER_PREFETCH UINT32_C(4)
+#define NM_AIR_MAX_UBO_DIV_SPECS    UINT32_C(8)
 #define NM_AIR_INVALID_REGID        UINT32_C(0xFC)
 
 typedef struct NmAirCompiler NmAirCompiler;
@@ -90,10 +91,13 @@ enum NmAirReflectionFlags {
     NM_AIR_REFL_FS_NO_SIDE_EFFECTS = 1u << 23, /* FS has no memory/UAV writes (!writes_memory) */
     NM_AIR_REFL_FS_EMPTY           = 1u << 24, /* FS is empty (no outputs/prefetch/side/DS effects) */
     NM_AIR_REFL_CS_WRITES_3D_IMAGE = 1u << 25, /* CS writes 3D/array image (Mesa 38c71656 Z-first opt) */
-    NM_AIR_REFL_TEXTURE_PRESENCE  = 1u << 26, /* Reads the per-stage directly bound texture mask */
+    NM_AIR_REFL_USES_SIMDGROUP_MATRIX = 1u << 26, /* Uses simdgroup_matrix_8x8 / async_copy (virtual 32-lane simdgroup) */
+    NM_AIR_REFL_CS_WGS_IDIV        = 1u << 27, /* Compute divides by workgroup_size */
+    NM_AIR_REFL_CS_WGS_LOOP        = 1u << 28, /* Compute loop step/bound depends on workgroup_size */
+    NM_AIR_REFL_TEXTURE_PRESENCE   = 1u << 29, /* Reads the per-stage directly bound texture mask */
 };
 
-#define NM_AIR_TEXTURE_PRESENCE_UBO_SLOT UINT32_C(232)
+#define NM_AIR_TEXTURE_PRESENCE_UBO_SLOT UINT32_C(248)
 #define NM_AIR_MAX_BRANCHSTACK           UINT32_C(64)
 
 typedef enum NmAirBindingKind {
@@ -107,6 +111,7 @@ typedef enum NmAirBindingKind {
     NM_AIR_BIND_ARGUMENT_BUFFER    = 8, /* Metal [[buffer(B)]] argument buffer (POD UBO at slot B; resource fields at 256+B*32+id) */
     NM_AIR_BIND_VISIBLE_FN_TABLE   = 9, /* Metal visible_function_table at [[buffer(N)]] */
     NM_AIR_BIND_ARGBUF_TP_PTR      = 10, /* Promoted read-only Tier-2 argbuf 64-bit buffer ptr -> TP L1 descriptor (slots 200..231); metal_index=B, type_size=field_off */
+    NM_AIR_BIND_TEX_MIP_TABLE      = 11, /* Per-mip image-store descriptor table (slots 232..247); metal_index=T, buffer_size=slot_count */
 } NmAirBindingKind;
 
 typedef enum NmAirAccessFlags {
@@ -217,6 +222,15 @@ typedef struct NmAirCompileRequest {
      * Supports linked stitched callees (direct or VFT) and standalone stitched entry functions. */
     const NmAirStitchGraph          *stitched_functions;
     uint32_t                         stitched_function_count;
+
+    /* Bitmask of compute [[buffer(0..30)]] slots lowered as 64-bit GlobalAddr via VA table (zero-init safe). */
+    uint32_t                         global_addr_buffer_mask;
+
+    /* Optional runtime UBO scalar specialization for integer divisor elimination (zero-init safe). */
+    uint32_t                         ubo_spec_count;
+    uint32_t                         ubo_spec_slots[NM_AIR_MAX_UBO_DIV_SPECS];
+    uint32_t                         ubo_spec_offsets[NM_AIR_MAX_UBO_DIV_SPECS];
+    uint32_t                         ubo_spec_values[NM_AIR_MAX_UBO_DIV_SPECS];
 } NmAirCompileRequest;
 
 /* Deterministic A740 bindless descriptor slot map (desc_set = 0 / 1):
@@ -430,6 +444,11 @@ typedef struct NmAirReflection {
     uint32_t            vs_clip_dist0_regid;         /* VARYING_SLOT_CLIP_DIST0 output regid (0xFC if unused) */
     uint32_t            vs_clip_dist1_regid;         /* VARYING_SLOT_CLIP_DIST1 output regid (0xFC if unused) */
     uint32_t            vs_clip_mask;                /* 8-bit clip distance write mask (bits 0..7) */
+
+    /* Reflected constant-offset 32-bit UBO scalar slots used as integer divisors (CS only). */
+    uint32_t            idiv_ubo_count;
+    uint32_t            idiv_ubo_slots[NM_AIR_MAX_UBO_DIV_SPECS];
+    uint32_t            idiv_ubo_offsets[NM_AIR_MAX_UBO_DIV_SPECS];
 } NmAirReflection;
 
 typedef struct NmAirCompiledShader {
@@ -498,6 +517,7 @@ typedef struct NmAirReflTypeNode {
     uint32_t data_size;          /* Pointer/Struct: byte size */
     uint32_t access;             /* Pointer/Texture: MTLBindingAccess (0=RO, 1=RW, 2=WO) */
     uint32_t is_argument_buffer; /* Pointer: 1 if argument buffer */
+    uint32_t is_constant_buffer; /* Pointer: 1 if constant address space (addrspace 2) */
     uint32_t texture_type;       /* Texture: MTLTextureType */
     uint32_t texture_data_type;  /* Texture: MTLDataType (Float=3, Half=16, Int=29, UInt=33) */
     uint32_t is_depth_texture;   /* Texture: 1 if depth */
@@ -591,9 +611,18 @@ NmAirStatus nm_air_metallib_inspect_argument_buffer(const uint8_t *metallib_byte
                                                     NmAirInspectedArgBuf *out_argbuf);
 void        nm_air_free_inspected_argument_buffer(NmAirInspectedArgBuf *argbuf);
 
+/* Thread-safe for concurrent calls sharing a single live NmAirCompiler* (matching Mesa Turnip's
+ * immutable ir3_compiler contract: each compile owns independent bitcode/NIR/IR3 state while
+ * ir3_compiler->shader_count is atomic and glsl_type singleton tables are mutex-guarded).
+ * Callers must keep `compiler` alive until all in-flight nm_air_compile() calls have returned. */
 NmAirStatus nm_air_compile(NmAirCompiler *compiler,
                            const NmAirCompileRequest *req,
                            NmAirCompiledShader *out_shader);
+
+/* Deep-copy an NmAirCompiledShader (IR3 binary, optional debug/error text, and reflection tables)
+ * so coalesced concurrent callers own independent buffers freed via nm_air_shader_free(). */
+NmAirStatus nm_air_shader_clone(const NmAirCompiledShader *src,
+                                NmAirCompiledShader *dst);
 
 void        nm_air_shader_free(NmAirCompiledShader *shader);
 

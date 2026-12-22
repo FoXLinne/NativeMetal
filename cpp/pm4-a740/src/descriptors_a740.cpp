@@ -1439,9 +1439,7 @@ NmEmitStatus nm_a740_pack_null_texture_descriptor(uint32_t out_dwords[16]) {
         A6XX_TEX_MEMOBJ_0_SWIZ_Y(A6XX_TEX_ZERO) |
         A6XX_TEX_MEMOBJ_0_SWIZ_Z(A6XX_TEX_ZERO) |
         A6XX_TEX_MEMOBJ_0_SWIZ_W(A6XX_TEX_ZERO);
-    out_dwords[2] =
-        A6XX_TEX_MEMOBJ_2_TYPE(A6XX_TEX_BUFFER) |
-        A6XX_TEX_MEMOBJ_2_STRUCTSIZETEXELS(1);
+    out_dwords[2] = A6XX_TEX_MEMOBJ_2_TYPE(A6XX_TEX_BUFFER);
     return NM_EMIT_OK;
 }
 
