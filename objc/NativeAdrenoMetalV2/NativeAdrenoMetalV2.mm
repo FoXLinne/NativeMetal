@@ -1729,10 +1729,6 @@ static inline BOOL nm_v2_compute_a740_pvtmem_layout(uint32_t rawBytes,
 }
 @end
 
-#if TARGET_OS_IPHONE
-@interface _MTLDevice : NSObject
-@end
-#else
 // Private IOGPU discovery base class resolved from IOGPU.framework at link time.
 // macOS +[IOGPUMetalDevice registerAcceleratorService:] requires MetalPluginClassName to
 // subclass IOGPUMetalDevice, while the returned device itself is a dynamically subclassed
@@ -40646,7 +40642,6 @@ static BOOL nm_v2_ios_feature_set(id device, NSUInteger featureSet, const void *
     if (featureSet >= 10000 && featureSet <= 10005) {
         return YES;
     }
-#endif
     // iOS GPUFamily 1..3 (enum 0..10 and 12..14; excludes 11/15/16 which require Apple tile
     // shaders/imageblocks). Default YES on Adreno 750 and default NO on macOS
     // Adreno 740 (opt-in via NATIVE_METAL_DISABLE_IOS_FEATURE_SETS=0 or
