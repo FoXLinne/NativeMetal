@@ -1490,12 +1490,23 @@ private:
         };
         const bool can_check_devwr_ro =
             module_has_device_writes_ && !disable_as1_ssbo_promote() && !disable_devwr_ro_ssbo() &&
-            fn.blocks.size() > 0u && fn.blocks.size() <= 64u;
+            fn.blocks.size() > 0u && fn.blocks.size() <= 512u;
         std::unordered_map<const AirInst *, std::pair<uint32_t, uint32_t>> inst_pos;
-        uint64_t cfg_reach_mask[64]{};
+        const size_t cfg_reach_words = (fn.blocks.size() + 63u) / 64u;
+        std::vector<uint64_t> cfg_reach_mask;
+        auto cfg_can_reach = [&](uint32_t src_bb, uint32_t dst_bb) -> bool {
+            return ((cfg_reach_mask[static_cast<size_t>(src_bb) * cfg_reach_words + (dst_bb >> 6)] >>
+                     (dst_bb & 63u)) &
+                    1ULL) != 0ULL;
+        };
+        auto cfg_set_reach = [&](uint32_t src_bb, uint32_t dst_bb) {
+            cfg_reach_mask[static_cast<size_t>(src_bb) * cfg_reach_words + (dst_bb >> 6)] |=
+                (1ULL << (dst_bb & 63u));
+        };
         std::vector<DevWriteSite> dev_writes;
         if (can_check_devwr_ro) {
             const uint32_t nbb = static_cast<uint32_t>(fn.blocks.size());
+            cfg_reach_mask.assign(static_cast<size_t>(nbb) * cfg_reach_words, 0ULL);
             for (uint32_t bi = 0u; bi < nbb; ++bi) {
                 const auto &bb = fn.blocks[bi];
                 for (uint32_t ii = 0u; ii < bb.insts.size(); ++ii) {
@@ -1570,22 +1581,24 @@ private:
                 if (!bb.insts.empty()) {
                     const auto &term = bb.insts.back();
                     if (term.kind == InstKind::Br) {
-                        if (term.br_true_bb < nbb) cfg_reach_mask[bi] |= (1ULL << term.br_true_bb);
-                        if (term.br_is_cond && term.br_false_bb < nbb) cfg_reach_mask[bi] |= (1ULL << term.br_false_bb);
+                        if (term.br_true_bb < nbb) cfg_set_reach(bi, term.br_true_bb);
+                        if (term.br_is_cond && term.br_false_bb < nbb) cfg_set_reach(bi, term.br_false_bb);
                     } else if (term.kind == InstKind::Switch) {
-                        if (term.br_false_bb < nbb) cfg_reach_mask[bi] |= (1ULL << term.br_false_bb);
+                        if (term.br_false_bb < nbb) cfg_set_reach(bi, term.br_false_bb);
                         for (const auto &sc : term.sw_cases) {
-                            if (sc.bb_idx < nbb) cfg_reach_mask[bi] |= (1ULL << sc.bb_idx);
+                            if (sc.bb_idx < nbb) cfg_set_reach(bi, sc.bb_idx);
                         }
                     }
                 }
             }
             // Floyd-Warshall transitive closure over non-empty CFG paths (bit j set iff bi ->+ j).
             for (uint32_t k = 0u; k < nbb; ++k) {
-                const uint64_t kbit = (1ULL << k);
-                const uint64_t kmask = cfg_reach_mask[k];
+                const uint64_t *krow = cfg_reach_mask.data() + static_cast<size_t>(k) * cfg_reach_words;
                 for (uint32_t bi = 0u; bi < nbb; ++bi) {
-                    if (cfg_reach_mask[bi] & kbit) cfg_reach_mask[bi] |= kmask;
+                    if (cfg_can_reach(bi, k)) {
+                        uint64_t *brow = cfg_reach_mask.data() + static_cast<size_t>(bi) * cfg_reach_words;
+                        for (size_t w = 0u; w < cfg_reach_words; ++w) brow[w] |= krow[w];
+                    }
                 }
             }
             // CFG-safe read-only direct `device` (as=1) Metal [[buffer(k)]] parameters:
@@ -1666,11 +1679,11 @@ private:
                     const uint32_t iL = pit->second.second;
                     for (const auto &ws : dev_writes) {
                         if (ws.bb == bL) {
-                            if (ws.idx < iL || ((cfg_reach_mask[ws.bb] >> bL) & 1ULL)) {
+                            if (ws.idx < iL || cfg_can_reach(ws.bb, bL)) {
                                 ok_direct_ro = false;
                                 break;
                             }
-                        } else if ((cfg_reach_mask[ws.bb] >> bL) & 1ULL) {
+                        } else if (cfg_can_reach(ws.bb, bL)) {
                             ok_direct_ro = false;
                             break;
                         }
@@ -2122,11 +2135,11 @@ private:
                                     break;
                                 }
                                 if (ws.bb == bL) {
-                                    if (ws.idx <= iL || ((cfg_reach_mask[ws.bb] >> bL) & 1ULL)) {
+                                    if (ws.idx <= iL || cfg_can_reach(ws.bb, bL)) {
                                         safe_ro = false;
                                         break;
                                     }
-                                } else if ((cfg_reach_mask[ws.bb] >> bL) & 1ULL) {
+                                } else if (cfg_can_reach(ws.bb, bL)) {
                                     safe_ro = false;
                                     break;
                                 }
