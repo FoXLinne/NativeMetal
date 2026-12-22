@@ -17,6 +17,7 @@
 #include <mutex>
 #include <sys/mman.h>
 #ifdef __APPLE__
+#include <TargetConditionals.h>
 #include <sys/param.h>
 #include <sys/mount.h>
 #else
@@ -290,10 +291,19 @@ bool write_all(int fd, const uint8_t *buf, size_t len) {
 }
 
 bool fsync_fd(int fd) {
+#if defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE
+    // iOS sandbox profiles (e.g. com.apple.WebKit.GPU) deny F_FULLFSYNC (fcntl 51) and fsync (95),
+    // and synchronous UFS barrier flushes add multi-ms stalls per cold shader. Atomic temp-file
+    // rename + SHA-256 verification on read protects cache integrity without stalling callers.
+    (void)fd;
+    return true;
+#else
 #ifdef F_FULLFSYNC
     if (::fcntl(fd, F_FULLFSYNC) == 0) return true;
 #endif
-    return ::fsync(fd) == 0;
+    if (::fsync(fd) == 0) return true;
+    return errno == EPERM || errno == EACCES || errno == ENOTSUP;
+#endif
 }
 
 bool is_metal_sandbox_cache_dir(const char *cache_dir) {
@@ -984,12 +994,14 @@ NmAirCacheStatus nm_air_cache_store(const char *cache_dir,
         return NM_AIR_CACHE_ERR_IO;
     }
 
+#if !(defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE)
     // Best-effort parent directory fsync for crash durability
     const int dfd = ::open(sub.c_str(), O_RDONLY);
     if (dfd >= 0) {
         (void)::fsync(dfd);
         (void)::close(dfd);
     }
+#endif
     return NM_AIR_CACHE_STORED;
 }
 
@@ -1303,12 +1315,35 @@ static NmAirCacheStatus get_mapped_pack(const char *pack_path,
         ro_mount = true;
     }
 #endif
-    const bool use_pread_index = (!allow_mmap || !ro_mount);
+    const bool try_mmap = (allow_mmap && ro_mount);
     auto entry = std::make_shared<MappedAirPack>();
     entry->path = pack_path;
     entry->file_size = file_size;
 
-    if (use_pread_index) {
+    bool mapped_ok = false;
+    if (try_mmap) {
+        void *mapped = ::mmap(nullptr, file_size, PROT_READ, MAP_PRIVATE, fd_guard.fd, 0);
+        if (mapped != MAP_FAILED) {
+            const uint8_t *base = static_cast<const uint8_t *>(mapped);
+            if (std::memcmp(base, "NMAIRPK1", 8) != 0) {
+                (void)::munmap(mapped, file_size);
+                return NM_AIR_CACHE_ERR_CORRUPT;
+            }
+            const uint32_t count = rd_le32(base + 8);
+            const uint32_t rsv = rd_le32(base + 12);
+            if (rsv != 0u || count > kPackMaxEntries ||
+                static_cast<uint64_t>(count) * kPackEntryBytes > file_size - kPackHeaderBytes) {
+                (void)::munmap(mapped, file_size);
+                return NM_AIR_CACHE_ERR_CORRUPT;
+            }
+            entry->index_base = base;
+            entry->mapped_base = base;
+            entry->fd = -1;
+            entry->count = count;
+            mapped_ok = true;
+        }
+    }
+    if (!mapped_ok) {
 #ifdef F_RDAHEAD
         // Disable speculative multi-hundred-KiB kernel read-ahead on random 4 KiB shader preads.
         (void)::fcntl(fd_guard.fd, F_RDAHEAD, 0);
@@ -1341,27 +1376,6 @@ static NmAirCacheStatus get_mapped_pack(const char *pack_path,
         entry->index_base = entry->index_buf->data();
         entry->mapped_base = nullptr;
         entry->fd = fd_guard.release();
-        entry->count = count;
-    } else {
-        void *mapped = ::mmap(nullptr, file_size, PROT_READ, MAP_PRIVATE, fd_guard.fd, 0);
-        if (mapped == MAP_FAILED) {
-            return NM_AIR_CACHE_ERR_IO;
-        }
-        const uint8_t *base = static_cast<const uint8_t *>(mapped);
-        if (std::memcmp(base, "NMAIRPK1", 8) != 0) {
-            (void)::munmap(mapped, file_size);
-            return NM_AIR_CACHE_ERR_CORRUPT;
-        }
-        const uint32_t count = rd_le32(base + 8);
-        const uint32_t rsv = rd_le32(base + 12);
-        if (rsv != 0u || count > kPackMaxEntries ||
-            static_cast<uint64_t>(count) * kPackEntryBytes > file_size - kPackHeaderBytes) {
-            (void)::munmap(mapped, file_size);
-            return NM_AIR_CACHE_ERR_CORRUPT;
-        }
-        entry->index_base = base;
-        entry->mapped_base = base;
-        entry->fd = -1;
         entry->count = count;
     }
     // Replace any existing entry for the same path and keep s_packs bounded so distinct paths never leak fds.

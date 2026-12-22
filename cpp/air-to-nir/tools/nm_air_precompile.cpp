@@ -381,6 +381,7 @@ int main(int argc, char **argv) {
     const char *metallib_path = argv[1];
     const char *cache_dir = nullptr;
     bool fs_desc_set_1 = false;
+    bool with_binning = false;
     uint32_t chip_id = NM_AIR_CHIP_ADRENO_740;
     std::vector<std::string> manifest_paths;
     for (int i = 2; i < argc; ++i) {
@@ -388,6 +389,8 @@ int main(int argc, char **argv) {
             cache_dir = argv[++i];
         } else if (std::strcmp(argv[i], "--fs-desc-set-1") == 0) {
             fs_desc_set_1 = true;
+        } else if (std::strcmp(argv[i], "--with-binning") == 0) {
+            with_binning = true;
         } else if (std::strcmp(argv[i], "--chip") == 0 && i + 1 < argc) {
             const char *c = argv[++i];
             if (std::strcmp(c, "a725") == 0 || std::strcmp(c, "A725") == 0 || std::strcmp(c, "725") == 0) {
@@ -532,6 +535,20 @@ int main(int argc, char **argv) {
             err_hist[std::to_string(static_cast<int>(st)) + "|" + e]++;
         }
         nm_air_shader_free(&sh);
+        if (with_binning && st == NM_AIR_OK && !used_synthetic_fc && fns[i].stage == NM_AIR_STAGE_VERTEX) {
+            NmAirCompileRequest breq = req;
+            breq.flags |= NM_AIR_FLAG_BINNING_PASS;
+            NmAirCompiledShader bsh{};
+            int bhit = 0;
+            const NmAirStatus bst = cache_dir ? nm_air_compile_cached(comp, cache_dir, &breq, &bsh, &bhit)
+                                              : nm_air_compile(comp, &breq, &bsh);
+            if (bst == NM_AIR_OK) {
+                if (bhit) ++cache_hits;
+                else if (cache_dir) ++cache_stores;
+                total_ir3_bytes += bsh.ir3_byte_count;
+            }
+            nm_air_shader_free(&bsh);
+        }
     }
 
     // Compile and cache specialized FC tuples from --fc-manifest matching this MTLB slice.

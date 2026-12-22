@@ -13793,8 +13793,17 @@ pub extern "C" fn nm_v2_map_mtl_pixel_format(mtl_fmt: u64) -> u16 {
         323 => PixelFormat::Rgba32Uint as u16,          // MTLPixelFormatRGB32Uint
         324 => PixelFormat::Rgba32Sint as u16,          // MTLPixelFormatRGB32Sint
         325 => PixelFormat::Rgba32Float as u16,         // MTLPixelFormatRGB32Float
-        // Apple extended-range 10-bit BGR10_XR ('b3a8' plane 0); XR10 (552..=555) is handled as a frontend alias only.
+        // Apple extended-range 10-bit BGR10_XR ('b3a8' plane 0); on macOS XR10 (552..=555) is a
+        // frontend alias only, while iOS 27 WebKit/backboardd import 'w30r' and 64-bit XR10 directly.
         550 => PixelFormat::Bgr10A2Unorm as u16,        // MTLPixelFormatBGR10_XR_2P_Plane0 ('b3a8' plane 0)
+        #[cfg(target_os = "ios")]
+        552 => PixelFormat::Rgba16Unorm as u16,         // MTLPixelFormatBGRA10_XR (64-bit, 8 bpp)
+        #[cfg(target_os = "ios")]
+        553 => PixelFormat::Rgba16Unorm as u16,         // MTLPixelFormatBGRA10_XR_sRGB (64-bit, 8 bpp)
+        #[cfg(target_os = "ios")]
+        554 => PixelFormat::Bgr10A2Unorm as u16,        // MTLPixelFormatBGR10_XR ('w30r')
+        #[cfg(target_os = "ios")]
+        555 => PixelFormat::Bgr10A2Unorm as u16,        // MTLPixelFormatBGR10_XR_sRGB
         _ => PixelFormat::None as u16,
     }
 }

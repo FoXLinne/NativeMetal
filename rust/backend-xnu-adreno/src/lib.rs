@@ -2353,6 +2353,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
             want_gpu_ro,
             want_rw_coherent_import,
             import_uncached_probe: is_iosurface_import && self.import_uncached_probe_supported(),
+            import_auto_uncached: self.import_auto_uncached_supported(),
             base_vis_flags: imp_flags,
             import_ubwc_layout,
         })
@@ -4519,6 +4520,7 @@ pub struct PreparedHostImport {
     pub want_gpu_ro: bool,
     pub want_rw_coherent_import: bool,
     pub import_uncached_probe: bool,
+    pub import_auto_uncached: bool,
     pub base_vis_flags: u32,
     pub import_ubwc_layout: Option<metal_plan::Ubwc4Layout>,
 }
@@ -4598,15 +4600,20 @@ pub fn execute_prepared_host_import_tunnel_raw(
     } else {
         map_perm::READ | map_perm::WRITE
     };
-    let probe_uncached_first =
-        !prep.want_gpu_ro && !prep.want_rw_coherent_import && prep.import_uncached_probe;
+    let use_auto_uncached = prep.import_auto_uncached;
+    let probe_uncached_first = !use_auto_uncached
+        && !prep.want_gpu_ro
+        && !prep.want_rw_coherent_import
+        && prep.import_uncached_probe;
     let mut map_req = NativeAdrenoAbiBoMap {
         handle,
         iova: prep.iova,
         permissions: mapped_permissions,
         writeback,
         shareability,
-        reserved: if probe_uncached_first {
+        reserved: if use_auto_uncached {
+            map_flag::AUTO_UNCACHED
+        } else if probe_uncached_first {
             map_flag::REQUIRE_UNCACHED
         } else {
             0
@@ -4622,8 +4629,16 @@ pub fn execute_prepared_host_import_tunnel_raw(
         as_bytes(&map_req),
         as_bytes_mut(&mut map_rep),
     );
-    let mut effective_rw_coherent_import = prep.want_rw_coherent_import && map_res.is_ok();
-    let mut effective_uncached_import = probe_uncached_first && map_res.is_ok();
+    let auto_uncached_hit =
+        use_auto_uncached && map_res.is_ok() && (map_rep.iova & 1) != 0;
+    if auto_uncached_hit {
+        map_rep.iova &= !1u64;
+        mapped_permissions = map_perm::READ | map_perm::WRITE;
+    }
+    let mut effective_rw_coherent_import =
+        prep.want_rw_coherent_import && map_res.is_ok() && !auto_uncached_hit;
+    let mut effective_uncached_import =
+        auto_uncached_hit || (probe_uncached_first && map_res.is_ok());
     if matches!(
         map_res,
         Err(XnuAdrenoError::IoKitError {

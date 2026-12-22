@@ -1191,9 +1191,10 @@ static void test_tier2_indirect_texture_before_resource_id() {
         return bound;
     };
     // CAT5 sam.3d.s2en.nonuniform with the sampler base in a1.x.
+    // Tier-2 descriptor heaps (with safe null slot 0) are always bound on first draw.
     constexpr uint64_t sample = 0xa0c9071874080003ULL;
-    assert(!draw(pipeline(@"direct_fs", (sample & ~(1ULL << 19)) | (1ULL << 47))));
-    assert(!draw(pipeline(@"legacy_fs", sample & ~(7ULL << 29))));
+    assert(draw(pipeline(@"direct_fs", (sample & ~(1ULL << 19)) | (1ULL << 47))));
+    assert(draw(pipeline(@"legacy_fs", sample & ~(7ULL << 29))));
     assert(draw(pipeline(@"indirect_fs", sample)));
     [enc endEncoding];
     [cb commit];
