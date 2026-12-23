@@ -1,14 +1,16 @@
-# NativeMetal for marble
+# NativeMetal for marble · iOS 18 archive
 
-The `port/marble-a725-ios18` branch targets the Redmi Note 12 Turbo and POCO F5 with SM7475, Adreno 725 and iOS 18.7.11 (22H384). The [marble device repository](https://github.com/FoXLinne/UniXNU_marble/tree/port/ios18.7.11-marble) builds the kernel, Mesa compiler libraries and signed runtime bundle.
+> **Archived and deprecated.** This branch preserves the iOS 18.7.11 driver for historical builds. Active development continues on [NativeMetal os27](https://github.com/FoXLinne/NativeMetal/tree/os27) and [UniXNU marble os27](https://github.com/FoXLinne/UniXNU_marble/tree/os27). For the archived release, use `os18` in both repositories.
+
+The `os18` branch targets the Redmi Note 12 Turbo and POCO F5 with SM7475, Adreno 725 and iOS 18.7.11 (22H384). The [marble device repository](https://github.com/FoXLinne/UniXNU_marble/tree/os18) builds the kernel, Mesa compiler libraries and signed runtime bundle.
 
 ## Build for marble
 
-Check out this branch at `work/upstream/NativeMetal` beside `work/UniXNU-marble`. Follow the [device build guide](https://github.com/FoXLinne/UniXNU_marble/blob/port/ios18.7.11-marble/docs/BUILDING.md) for system inputs, Rust 1.98.0 and the iPhoneOS cross build. Run `./marble build NAME` in the device repository for an eight-core Apple USB package.
+Check out this branch at `work/upstream/NativeMetal` beside `work/UniXNU-marble`. Follow the [device build guide](https://github.com/FoXLinne/UniXNU_marble/blob/os18/docs/BUILDING.md) for system inputs, Rust 1.98.0 and the iPhoneOS cross build. Run `./marble build NAME` in the device repository for an eight-core Apple USB package.
 
 The tested `apple-usb-v1` pair uses device commit `44bec945` and NativeMetal `e907ca7`. The frontend handles absolute metallib paths without a URL scheme and initializes indirect texture heaps before the first resource ID. The runtime links the AIR, NIR, IR3 and PM4 paths. The device repository checks the final dynamic library list.
 
-The macOS host test `python3 tools/run_objc_tests.py` currently reaches a known `yShadow` assertion in `test_iosurface_active_ro_then_rw_shadow_fallback`. See the [device verification notes](https://github.com/FoXLinne/UniXNU_marble/blob/port/ios18.7.11-marble/docs/BRINGUP.md) for the package comparison.
+The macOS host test `python3 tools/run_objc_tests.py` currently reaches a known `yShadow` assertion in `test_iosurface_active_ro_then_rw_shadow_fallback`. See the [device verification notes](https://github.com/FoXLinne/UniXNU_marble/blob/os18/docs/BRINGUP.md) for the package comparison.
 
 ## Upstream sheng target
 
