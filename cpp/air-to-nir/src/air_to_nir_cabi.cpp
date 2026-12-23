@@ -617,9 +617,9 @@ const char *nm_air_compiler_revision(void) {
             return e && e[0] != '\0' && e[0] != '0';
         };
         // Keep default revision tag compact (< 180 bytes) so air_cache files stay well under limits.
-        // v125: partition air.simd_shuffle_and_fill_{down,up} into Apple 32-lane SIMD groups
-        // on Adreno wave64/wave128 compute shaders.
-        std::string tag = "air-to-nir-v125-tp248-a725-tpcap" + std::to_string(fstpcap) +
+        // v127: propagate iadd/ishl/const-imul bounds in opt_lower_addr_imul_to_24bit and flatten
+        // diamond store_shared(ro_ssbo|0) into speculatable isam.v + bcsel + single store_shared.
+        std::string tag = "air-to-nir-v127-tp248-a725-tpcap" + std::to_string(fstpcap) +
                           "-w128r" + std::to_string(w128_cap) + "mw" + std::to_string(w128_minw) +
                           "w4i" + std::to_string(w128_w4i);
         if (force_fine_deriv) tag += "-finederiv";
@@ -636,7 +636,7 @@ const char *nm_air_compiler_revision(void) {
         if (env_off("NM_AIR_SMALL_TPG_SINGLE")) tag += "-nosmtpg";
         if (env_off("NM_AIR_CS_SINGLE_LOW_OCC")) tag += "-nolowocc";
         if (env_on("NM_AIR_RO_GLOBAL_PER_SLOT")) tag += "-rogl";
-        if (env_on("NM_AIR_RO_SSBO_ISAM")) tag += "-roisam";
+        if (env_off("NM_AIR_RO_SSBO_ISAM")) tag += "-noroisam";
         if (no_w8occ) tag += "-now8occ";
         if (no_txfinc) tag += "-notxfinc";
         if (no_f16div) tag += "-nof16div";
