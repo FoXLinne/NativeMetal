@@ -4198,7 +4198,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                         // all-TILE6_3 multi-tile, heavy multi-tile 3D depth (>=16 draws), multi-tile
                         // HDR float, and A750 / NATIVE_METAL_PREFER_SYSMEM_1X=1 passes directly to SYSMEM.
                         const bool a740_prefer_sysmem_1x =
-                            (limits.chip_id == NM_ADRENO740_CHIP_ID) &&
+                            (limits.chip_id == NM_ADRENO740_CHIP_ID || limits.chip_id == NM_ADRENO725_CHIP_ID) &&
                             a740_prefer_sysmem_1x_active(limits.lrz_tracker != nullptr);
                         if (!preferGmem1x &&
                             (rp.sample_count ? rp.sample_count : 1u) == 1u &&
@@ -4399,7 +4399,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                     }
                                 }
                                 const bool a740_gmem_clear_ubwc =
-                                    (limits.chip_id == NM_ADRENO740_CHIP_ID) &&
+                                    (limits.chip_id == NM_ADRENO740_CHIP_ID || limits.chip_id == NM_ADRENO725_CHIP_ID) &&
                                     a740_gmem_clear_ubwc_enabled() &&
                                     has_tiled_or_ubwc && !has_stored_linear_color &&
                                     any_clear && !any_load && !has_indirect_draw &&
@@ -4454,45 +4454,35 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                         ((plan.total_tiles >= 3u && (early_draw_count >= 4u || keep_t3_3d_loaded) && (!any_load || keep_t3_3d_loaded)) ||
                                          (plan.total_tiles == 2u && early_draw_count >= 8u && (!any_load || keep_t2_loaded_mrt4)) ||
                                          (plan.total_tiles == 1u && early_draw_count >= 8u))))));
-                                // Adreno 725 has 2 MiB GMEM (6 tiles for 1080x2400/1125x2436 BGRA8) and only
-                                // 1 MiB SYSMEM Color CCU (vs 3 MiB GMEM / 1.5-3 MiB CCU on A740/A750). Keep
-                                // full-screen 6-12 tile UI/blur/EDR passes in 2 MiB GMEM instead of thrashing 1 MiB CCU
-                                // and eliminate GMEM<->SYSMEM CCU mode ping-pong across multi-pass backdrop blur chains.
-                                const bool is_a725_chip = (limits.chip_id == NM_ADRENO725_CHIP_ID);
-                                const uint32_t high_tile_limit = is_a725_chip ? 12u : 4u;
-                                if (is_a725_chip && all_persistent_tiled63 && plan.total_tiles <= high_tile_limit) {
-                                    all_persistent_tiled63 = false;
-                                }
                                 const bool multi_tile_heavy =
-                                    !has_scissor_cmd && (plan.total_tiles > high_tile_limit) &&
+                                    !has_scissor_cmd && (plan.total_tiles > 4u) &&
                                     any_persistent_color && !has_transient_att &&
                                     (early_draw_count >= 4u);
                                 // Goal 5 (#169 P2): heavy 3D chunk passes (e.g. Minecraft) use Clear+DontCare
                                 // backed depth with >=32 draws across >4 tiles; pre-VSC GMEM replays every draw
                                 // per tile, whereas SYSMEM + 3 MiB CCU + HW LRZ avoids N*tiles amplification.
                                 const bool heavy_3d_transient_ds =
-                                    !has_scissor_cmd && (plan.total_tiles > high_tile_limit) &&
+                                    !has_scissor_cmd && (plan.total_tiles > 4u) &&
                                     any_persistent_color && !has_transient_color &&
                                     has_transient_ds_backed && !has_memoryless_ds &&
                                     (early_draw_count >= 32u);
                                 // Upstream PR #64: early-demote multi-tile 3D depth passes (>=16 draws) and
                                 // multi-tile HDR float passes on A740 (when persistent, non-scissored, non-memoryless).
-                                // On A725 (1 MiB CCU, 2 MiB GMEM), keep <=12-tile HDR float passes in GMEM.
                                 const bool hdr_float_demote =
-                                    has_hdr_float_color && (!is_a725_chip || plan.total_tiles > high_tile_limit);
+                                    has_hdr_float_color;
                                 const bool a740_hdr_or_heavy_depth =
                                     !is_a750_chip && !has_scissor_cmd && (plan.total_tiles > 1u) &&
                                     any_persistent_color && !has_transient_color && !has_memoryless_ds &&
                                     ((rp.has_depth_stencil && early_draw_count >= 16u) ||
                                      hdr_float_demote);
                                 // R6 pre-VSC A740 high-tile demotion: without HW VSC tile culling,
-                                // 1x non-FB-fetch passes over >4 tiles (or >8 on 2 MiB GMEM A725) with
+                                // 1x non-FB-fetch passes over >4 tiles with
                                 // persistent color and no memoryless/transient color attachment run faster
                                 // in SYSMEM than replaying across many GMEM tiles.
                                 const bool a740_high_tile_color_early =
                                     (limits.chip_id == NM_ADRENO740_CHIP_ID ||
                                      limits.chip_id == NM_ADRENO725_CHIP_ID) &&
-                                    !has_scissor_cmd && (plan.total_tiles > high_tile_limit) &&
+                                    !has_scissor_cmd && (plan.total_tiles > 4u) &&
                                     (early_draw_count >= 1u) &&
                                     any_persistent_color && !has_transient_color &&
                                     !has_memoryless_ds;
@@ -4505,7 +4495,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                 // N*BLIT_EVENT_STORE in GMEM without saving DDR writes. Route directly to
                                 // SYSMEM so consecutive blur passes run back-to-back in 1 MiB CCU + 1 MiB LLCC.
                                 const bool a725_few_draw_filter_early =
-                                    is_a725_chip &&
+                                    limits.chip_id == NM_ADRENO725_CHIP_ID &&
                                     !has_scissor_cmd &&
                                     !rp.has_depth_stencil &&
                                     (plan.total_tiles > 1u) &&
@@ -4527,7 +4517,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                     early_draw_count == 0u && plan.total_tiles > 1u &&
                                     has_stored_linear_color;
                                 const bool a740_3d_sysmem_1x =
-                                    (limits.chip_id == NM_ADRENO740_CHIP_ID) &&
+                                    (limits.chip_id == NM_ADRENO740_CHIP_ID || limits.chip_id == NM_ADRENO725_CHIP_ID) &&
                                     a740_3d_sysmem_1x_enabled() &&
                                     (limits.lrz_tracker != nullptr) &&
                                     (plan.total_tiles <= 4u) &&
@@ -5743,15 +5733,15 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                         // passes replay every draw & WFI across every tile. Demote those high-tile
                         // passes to SYSMEM while keeping 1..4 tile passes (e.g. Obs5Bench) in GMEM.
                         const bool is_a725_post_chip = (limits.chip_id == NM_ADRENO725_CHIP_ID);
-                        const uint32_t post_high_tile_limit = is_a725_post_chip ? 12u : 4u;
-                        const uint64_t fb_barrier_tile_limit = is_a725_post_chip ? 36ULL : 12ULL;
+                        const uint32_t post_high_tile_limit = 4u;
+                        const uint64_t fb_barrier_tile_limit = 12ULL;
                         bool fb_fetch_pre_vsc_demote = false;
                         if (is_fb_fetch_pass) {
                             atomic_update_max(g_fb_guard_max_tiles, gmem_active_tiles);
                             atomic_update_max(g_fb_guard_max_draws, pass_draw_count);
                             atomic_update_max(g_fb_guard_max_barriers, fb_fetch_barrier_count);
                             bool fb_persistent_1x_ok = false;
-                            if (limits.chip_id == NM_ADRENO740_CHIP_ID &&
+                            if ((limits.chip_id == NM_ADRENO740_CHIP_ID || limits.chip_id == NM_ADRENO725_CHIP_ID) &&
                                 a740_prefer_sysmem_1x_active(limits.lrz_tracker != nullptr) &&
                                 (rp.sample_count ? rp.sample_count : 1u) == 1u &&
                                 gmem_active_tiles > 1u) {
@@ -6007,7 +5997,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                             return (e && e[0] != '\0') ? static_cast<uint32_t>(strtoul(e, nullptr, 10)) : 0u;
                         }();
                         bool post_a740_gmem_clear_ubwc = false;
-                        if (limits.chip_id == NM_ADRENO740_CHIP_ID &&
+                        if ((limits.chip_id == NM_ADRENO740_CHIP_ID || limits.chip_id == NM_ADRENO725_CHIP_ID) &&
                             a740_gmem_clear_ubwc_enabled() &&
                             !preferGmem1x &&
                             (rp.sample_count ? rp.sample_count : 1u) == 1u &&
@@ -6106,16 +6096,10 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                 }
                             }
                             all_persistent_tiled63_1x = any_att && ok && (gmem_active_tiles > 1u);
-                            if (is_a725_post_chip && all_persistent_tiled63_1x &&
-                                gmem_active_tiles <= post_high_tile_limit) {
-                                all_persistent_tiled63_1x = false;
-                                if (vsc_eligible_base && vsc_gmem_tiled_1x_enabled()) {
-                                    vsc_promoted_tiled63 = true;
-                                }
-                            } else if (all_persistent_tiled63_1x &&
-                                       ((vsc_eligible_base && vsc_gmem_tiled_1x_enabled() && pass_draw_count >= 4u) ||
-                                        (limits.chip_id == NM_ADRENO750_CHIP_ID && post_any_clear && !post_any_load) ||
-                                        post_a740_gmem_clear_ubwc)) {
+                            if (all_persistent_tiled63_1x &&
+                                ((vsc_eligible_base && vsc_gmem_tiled_1x_enabled() && pass_draw_count >= 4u) ||
+                                 (limits.chip_id == NM_ADRENO750_CHIP_ID && post_any_clear && !post_any_load) ||
+                                 post_a740_gmem_clear_ubwc)) {
                                 all_persistent_tiled63_1x = false;
                                 vsc_promoted_tiled63 = true;
                             }
@@ -6190,9 +6174,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                             (post_linear_ls_mrts >= 2u) &&
                             (pass_draw_count < 32u);
                         const uint32_t post_color_tile_limit =
-                            is_a725_post_chip
-                                ? post_high_tile_limit
-                                : (a740_prefer_sysmem_1x_active(limits.lrz_tracker != nullptr) ? 1u : 4u);
+                            a740_prefer_sysmem_1x_active(limits.lrz_tracker != nullptr) ? 1u : 4u;
                         const bool a740_high_tile_color_demote =
                             (limits.chip_id == NM_ADRENO740_CHIP_ID ||
                              limits.chip_id == NM_ADRENO725_CHIP_ID) &&

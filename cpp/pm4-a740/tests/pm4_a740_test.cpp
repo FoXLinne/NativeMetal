@@ -15198,6 +15198,14 @@ void test_pr71_fastsync_a740_vsc_gate_and_etc2_astc() {
         for (bool concurrent : {false, true}) {
             NmPm4PassEmitStats st{};
             const auto words = run_chip(NM_ADRENO725_CHIP_ID, st, concurrent);
+            if (!a740_sys1x_off) {
+                assert(st.sysmem_emitted == 1u && st.gmem_emitted == 0u);
+                assert(count_events(words, LRZ_FLUSH_INVALIDATE) >= 1u);
+                assert(count_events(words, VSC_BINNING_START) == 0u);
+                assert(count_events(words, VSC_BINNING_END) == 0u);
+                assert(count_pkt7(words, CP_SET_BIN_DATA5_OFFSET) == 0u);
+                continue;
+            }
             assert(st.gmem_emitted == 1u && st.sysmem_emitted == 0u);
             assert(count_events(words, VSC_BINNING_START) == 1u);
             assert(count_events(words, VSC_BINNING_END) == 1u);
