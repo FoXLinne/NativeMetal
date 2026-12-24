@@ -613,6 +613,34 @@ static BOOL nm_v2_probe_writable_dir(NSFileManager *fm, NSString *dir, const cha
     return YES;
 }
 
+#if TARGET_OS_IPHONE && NM_V2_HAS_AIR_CACHE
+// AIR entries use two shard directories and atomic rename, unlike Metal's flat files.
+static bool nm_v2_air_shard_writable(const char *path) {
+    if (!path || !*path) return false;
+    auto ensure = [](const char *p) {
+        struct stat st{};
+        if (lstat(p, &st) == 0) return S_ISDIR(st.st_mode) != 0;
+        return mkdir(p, 0755) == 0 || (errno == EEXIST && lstat(p, &st) == 0 && S_ISDIR(st.st_mode));
+    };
+    if (!ensure(path)) return false;
+    const std::string first = std::string(path) + "/00", leaf = first + "/00";
+    if (!ensure(first.c_str()) || !ensure(leaf.c_str())) return false;
+    const std::string dst = leaf + "/.probe-" + std::to_string(getpid()) + "-" + std::to_string(arc4random());
+    const std::string tmp = dst + ".tmp";
+    int fd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    if (fd < 0) return false;
+    bool ok = write(fd, "1", 1) == 1;
+    close(fd);
+    if (!ok || rename(tmp.c_str(), dst.c_str()) != 0) { unlink(tmp.c_str()); return false; }
+    fd = open(dst.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    char value = 0;
+    ok = fd >= 0 && read(fd, &value, 1) == 1 && value == '1';
+    if (fd >= 0) close(fd);
+    unlink(dst.c_str());
+    return ok;
+}
+#endif
+
 static NSString *nm_v2_pick_writable_cache_dir(NSString *subName,
                                                const char *metalSandboxPrefix,
                                                BOOL allowTempItemsFallback,
@@ -638,6 +666,10 @@ static NSString *nm_v2_pick_writable_cache_dir(NSString *subName,
     auto tryDir = ^BOOL(NSString *dir, const char *probePrefix, BOOL isMetalNaming) {
         if (!dir || dir.length == 0) return NO;
         if (nm_v2_probe_writable_dir(fm, dir, probePrefix)) {
+#if TARGET_OS_IPHONE && NM_V2_HAS_AIR_CACHE
+            if ([subName isEqualToString:@"NativeAdrenoMetalV2-air-cache"] &&
+                !nm_v2_air_shard_writable(dir.fileSystemRepresentation)) return NO;
+#endif
             if (outMetalSandboxNaming) *outMetalSandboxNaming = isMetalNaming;
             if (nm_v2_log_cache_enabled()) {
                 fprintf(stderr, "[NM-V2 pid=%d] cache[%s] -> %s (metal_naming=%d)\n",
@@ -750,35 +782,11 @@ static const char *nm_v2_ios_air_root() {
     const time_t now = time(nullptr);
     if (now < nextTry && nextTry - now <= 1) return nullptr;
     nextTry = now + 1;
-    const uid_t uid = geteuid();
-    const bool bb = uid == 501 && getprogname() && !strcmp(getprogname(),"backboardd");
-    const char *root = bb ? "/var/mobile/Library/Caches/com.apple.backboardd" :
-                       uid == 501 ? "/private/var/mobile/Library/Caches/org.unixnu.metal" :
-                       uid == 0 ? "/private/var/root/Library/Caches/org.unixnu.metal" : nullptr;
-    if (!root) return nullptr;
-    static char path[256];
-    snprintf(path, sizeof(path), "%s/%s", root, bb ? "air-v3" : "NativeAdrenoMetalV2-air-cache");
-    auto ensure = [](const char *p) {
-        struct stat st{};
-        if (lstat(p, &st) == 0) return S_ISDIR(st.st_mode) != 0;
-        return mkdir(p, 0755) == 0 || (errno == EEXIST && lstat(p, &st) == 0 && S_ISDIR(st.st_mode));
-    };
-    if (!ensure(root) || !ensure(path)) return nullptr;
-    const std::string first = std::string(path) + "/00", leaf = first + "/00";
-    if (!ensure(first.c_str()) || !ensure(leaf.c_str())) return nullptr;
-    const std::string dst = leaf + "/.probe-" + std::to_string(getpid()) + "-" + std::to_string(arc4random());
-    const std::string tmp = dst + ".tmp";
-    int fd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
-    if (fd < 0) return nullptr;
-    bool ok = write(fd, "1", 1) == 1;
-    close(fd);
-    if (!ok || rename(tmp.c_str(), dst.c_str()) != 0) { unlink(tmp.c_str()); return nullptr; }
-    fd = open(dst.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
-    char value = 0;
-    ok = fd >= 0 && read(fd, &value, 1) == 1 && value == '1';
-    if (fd >= 0) close(fd);
-    unlink(dst.c_str());
-    if (!ok) return nullptr;
+    constexpr const char *root = "/var/mobile/Library/Caches/com.apple.backboardd";
+    constexpr const char *path = "/var/mobile/Library/Caches/com.apple.backboardd/air-v3";
+    struct stat st{};
+    if (lstat(root, &st) != 0 && mkdir(root, 0755) != 0 && errno != EEXIST) return nullptr;
+    if (lstat(root, &st) != 0 || !S_ISDIR(st.st_mode) || !nm_v2_air_shard_writable(path)) return nullptr;
     ready.store(path, std::memory_order_release);
     return path;
 }
@@ -790,7 +798,8 @@ static const char *nm_v2_air_cache_dir(void) {
     static const bool usePersistent = [] {
         const char *overrideDir = getenv("NATIVE_METAL_CACHE_DIR");
         const char *disabled = getenv("NATIVE_METAL_DISABLE_DISK_CACHE");
-        return (!overrideDir || !*overrideDir) && (!disabled || *disabled != '1');
+        return geteuid() == 501 && getprogname() && !strcmp(getprogname(), "backboardd") &&
+               (!overrideDir || !*overrideDir) && (!disabled || *disabled != '1');
     }();
     if (usePersistent) {
         if (const char *root = nm_v2_ios_air_root()) return root;
@@ -867,45 +876,7 @@ static const char *nm_v2_air_cache_dir(void) {
             }
         }
 
-#if !TARGET_OS_OSX
-        // On iOS/iPadOS 27, persist backboardd's compiled IR3 shaders under
-        // /var/mobile/Library/Caches/com.apple.backboardd/air-v3 (0755) so sandboxed clients
-        // can read them cross-process across reboots (mobile/tmp is wiped on boot).
-        {
-            const char *progName = getprogname();
-            if (progName && strcmp(progName, "backboardd") == 0) {
-                const struct passwd *pw = getpwuid(geteuid());
-                const char *home = (pw && pw->pw_dir && pw->pw_dir[0] == '/') ? pw->pw_dir : "/var/mobile";
-                NSString *iosDir = [NSString stringWithFormat:@"%s/Library/Caches/com.apple.backboardd/air-v3", home];
-                BOOL isD = NO;
-                BOOL okIos = NO;
-                if ([fm fileExistsAtPath:iosDir isDirectory:&isD]) {
-                    okIos = isD && (access(iosDir.fileSystemRepresentation, W_OK | X_OK) == 0);
-                } else {
-                    NSError *mkErr = nil;
-                    okIos = [fm createDirectoryAtPath:iosDir
-                          withIntermediateDirectories:YES
-                                           attributes:@{NSFilePosixPermissions: @0755}
-                                                error:&mkErr] &&
-                            (access(iosDir.fileSystemRepresentation, W_OK | X_OK) == 0);
-                }
-                if (okIos) {
-                    const char *utf8 = iosDir.fileSystemRepresentation;
-                    const size_t len = utf8 ? strlen(utf8) : 0u;
-                    if (len > 0 && len < sizeof(sCacheDir)) {
-                        memcpy(sCacheDir, utf8, len + 1u);
-                        sCacheEnabled = YES;
-                        return;
-                    }
-                }
-            }
-        }
-#endif
-
-        // Prefer reboot-persistent per-user cache directories first (_CS_DARWIN_USER_CACHE_DIR,
-        // sandbox-whitelisted com.apple.metalfe / com.apple.metal subtrees, then ~/Library/Caches)
-        // so compiled .nmir3 shader caches survive reboots even inside strict sandboxes like
-        // Chromium gpu.sb, falling back to NSTemporaryDirectory() and /var/tmp if needed.
+        // Container clients use the bundle Metal directory or their private temporary directory.
         NSString *picked = nm_v2_pick_writable_cache_dir(@"NativeAdrenoMetalV2-air-cache",
                                                          "functions", NO, nullptr);
         if (picked.length > 0) {
@@ -21854,8 +21825,8 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
         NmAirCompiledShader compiled{};
         NmAirStatus ast = NM_AIR_ERR_BACKEND_UNAVAILABLE;
 #if NM_V2_HAS_AIR_CACHE
-        const char *cacheDir = nm_v2_air_cache_dir();
-        const char *sysCacheDir = nm_v2_system_air_cache_dir();
+        const char *cacheDir = nullptr;
+        const char *sysCacheDir = nullptr;
         BOOL seedPackAllowMmap = NO;
         const char *seedPack = nm_v2_bundle_air_seed_pack_path(&seedPackAllowMmap);
         const char *seedDir = nm_v2_bundle_air_seed_cache_dir();
@@ -21871,7 +21842,7 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
         bool haveKey = false;
         bool cacheHit = false;
         const uint32_t cacheChipId = st->_devInfo.chip_id ? st->_devInfo.chip_id : NM_AIR_CHIP_ADRENO_740;
-        if (!captureDebug && (cacheDir || sysCacheDir || seedPack || seedDir)) {
+        if (!captureDebug) {
             if (nm_air_cache_compute_key(cacheChipId, &req, &cacheKey) == NM_AIR_OK) {
                 haveKey = true;
             }
@@ -21884,6 +21855,8 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
                 sAirCachePackHits.fetch_add(1u, std::memory_order_relaxed);
             }
         }
+        // A precompiled pack hit needs no filesystem probes or writable cache.
+        if (!cacheHit && haveKey) cacheDir = nm_v2_air_cache_dir();
         if (!cacheHit && haveKey && cacheDir) {
             if (nm_air_cache_load(cacheDir, cacheChipId, &cacheKey, &compiled) == NM_AIR_CACHE_HIT) {
                 ast = NM_AIR_OK;
@@ -21891,6 +21864,7 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
                 sAirCacheWritableHits.fetch_add(1u, std::memory_order_relaxed);
             }
         }
+        if (!cacheHit && haveKey) sysCacheDir = nm_v2_system_air_cache_dir();
         if (!cacheHit && haveKey && sysCacheDir && (!cacheDir || strcmp(sysCacheDir, cacheDir) != 0)) {
             if (nm_air_cache_load(sysCacheDir, cacheChipId, &cacheKey, &compiled) == NM_AIR_CACHE_HIT) {
                 ast = NM_AIR_OK;
@@ -21898,6 +21872,21 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
                 sAirCacheSysHits.fetch_add(1u, std::memory_order_relaxed);
             }
         }
+#if TARGET_OS_IPHONE
+        // Reuse the previous shared cache during migration without writing outside the container.
+        static const char *legacyDir = []() -> const char * {
+            if (geteuid() == 501) return "/private/var/mobile/Library/Caches/org.unixnu.metal/NativeAdrenoMetalV2-air-cache";
+            if (geteuid() == 0) return "/private/var/root/Library/Caches/org.unixnu.metal/NativeAdrenoMetalV2-air-cache";
+            return nullptr;
+        }();
+        if (!cacheHit && haveKey && legacyDir && sysCacheDir && strcmp(legacyDir, sysCacheDir) &&
+            (!cacheDir || strcmp(legacyDir, cacheDir)) &&
+            nm_air_cache_load(legacyDir, cacheChipId, &cacheKey, &compiled) == NM_AIR_CACHE_HIT) {
+            ast = NM_AIR_OK;
+            cacheHit = true;
+            sAirCacheSysHits.fetch_add(1u, std::memory_order_relaxed);
+        }
+#endif
         if (!cacheHit && haveKey && seedDir && (!cacheDir || strcmp(seedDir, cacheDir) != 0)) {
             if (nm_air_cache_load(seedDir, cacheChipId, &cacheKey, &compiled) == NM_AIR_CACHE_HIT) {
                 ast = NM_AIR_OK;
@@ -29859,15 +29848,15 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
         NMV2DeviceState *st = capturedState ?: nm_v2_state(_device);
         for (NMV2PendingPresent *p in presents) {
             if (sForcePresentCpuSync && p->_texture && st && st->_dev && p->_texture->_res.token_id != 0) {
-                const BOOL isGpuRot = (p->_texture->_gpuRotMode != 0u && p->_texture->_gpuRotPhysView.token_id != 0);
+                NMV2Texture *rotRoot = nm_v2_texture_gpu_rot_root(p->_texture);
                 NMV2PhysRange pPr{};
-                const BOOL hasPPr = isGpuRot
-                    ? ((p->_texture->_gpuRotPhysRange.byteExtent > 0ULL) ? ((pPr = p->_texture->_gpuRotPhysRange), YES) : NO)
+                const BOOL hasPPr = rotRoot
+                    ? ((rotRoot->_gpuRotPhysRange.byteExtent > 0ULL) ? ((pPr = rotRoot->_gpuRotPhysRange), YES) : NO)
                     : nm_v2_texture_effective_phys_range(p->_texture, &pPr);
                 std::vector<NMV2PhysRange> rgs;
                 if (hasPPr) rgs.push_back(pPr);
                 std::vector<NmV2ResourceInfo> toks;
-                toks.push_back(isGpuRot ? p->_texture->_gpuRotPhysView : p->_texture->_res);
+                toks.push_back(rotRoot ? rotRoot->_gpuRotPhysView : p->_texture->_res);
                 NMV2DirectRootCpuScope pScope{};
                 const int32_t syncRc = [st _beginDirectCpuCacheScopeForRanges:rgs
                                                                   extraTokens:toks
@@ -30772,8 +30761,8 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
                 for (NMV2PendingPresent *p in _presentedDrawables) {
                     uint32_t tok = 0u;
                     if (p->_texture) {
-                        tok = (p->_texture->_gpuRotMode != 0u && p->_texture->_gpuRotPhysView.token_id != 0)
-                            ? (uint32_t)p->_texture->_gpuRotPhysView.token_id
+                        NMV2Texture *rotRoot = nm_v2_texture_gpu_rot_root(p->_texture);
+                        tok = rotRoot ? (uint32_t)rotRoot->_gpuRotPhysView.token_id
                             : (uint32_t)p->_texture->_res.token_id;
                     }
                     candTokens.push_back(tok);
