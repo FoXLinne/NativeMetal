@@ -1371,12 +1371,8 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
         const char *e = getenv("NATIVE_METAL_DISABLE_SCOPED_EVENT_SIGNAL");
         return e && e[0] != '\0' && e[0] != '0';
     }();
-    // Both A740 (gen2) and A725 (gen1) have has_coherent_ubwc_flag_caches = true
-    // (no A750 ubwc_coherency_quirk), allowing UCHE-coherent transitions into direct compute.
     const bool a740_ubwc_uche_ok =
-        (limits.chip_id == NM_ADRENO740_CHIP_ID ||
-         limits.chip_id == NM_ADRENO725_CHIP_ID) &&
-        !sDisableUbwcUcheCoherent;
+        (limits.chip_id == NM_ADRENO740_CHIP_ID) && !sDisableUbwcUcheCoherent;
     const uint32_t lrz_active_slots =
         std::min<uint32_t>(nm_pm4_lrz_active_slots(limits.chip_id), NM_PM4_LRZ_MAX_SLOTS);
     const uint32_t vsc_min_bo_bytes =
@@ -2046,8 +2042,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
         uint64_t sys_words;
         bool indirect, scissor, general_barrier, fb_before_barrier, has_pipe_bind;
     };
-    auto inspect_pass = [&](uint32_t begin, uint32_t limit, bool fused,
-                            const NmRenderPassBeginPayload &target) -> PassFacts {
+    auto inspect_pass = [&](uint32_t begin, uint32_t limit, bool fused) -> PassFacts {
         PassFacts f{};
         f.end = limit;
         f.last_work = begin;
@@ -2068,22 +2063,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                     pipe_fb = mask != 0;
                     continue;
                 }
-                case NM_CMD_SET_VIEWPORT_SCISSOR: {
-                    // Metal emits the default full-target scissor with the viewport.
-                    // It cannot eliminate any tiles from a filter pass.
-                    if (limits.chip_id != NM_ADRENO725_CHIP_ID ||
-                        c.payload_bytes != sizeof(NmViewportScissorPayload)) {
-                        f.scissor = true;
-                    } else if (!f.scissor) {
-                        NmViewportScissorPayload vp{};
-                        std::memcpy(&vp, batch_bytes + hdr.payload_offset + c.payload_offset, sizeof(vp));
-                        f.scissor = vp.viewport_index || vp.viewport_count > 1u ||
-                                    vp.scissor_x || vp.scissor_y ||
-                                    vp.scissor_w < target.render_width ||
-                                    vp.scissor_h < target.render_height;
-                    }
-                    continue;
-                }
+                case NM_CMD_SET_VIEWPORT_SCISSOR: f.scissor = true; continue;
                 case NM_CMD_BARRIER:
                     if (c.inline_args[0] == 1 && !c.inline_args[1]) ++f.fb_barriers;
                     else f.general_barrier = true;
@@ -4071,28 +4051,9 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                         return e && e[0] != '\0' && e[0] != '0';
                     }();
                     const bool preferGmem1x = limits.prefer_gmem_1x || envPreferGmemTiled1x;
-                    const PassFacts facts = inspect_pass(ci, hdr.command_count, false, rp);
+                    const PassFacts facts = inspect_pass(ci, hdr.command_count, false);
                     const uint32_t gmem_end_ci = facts.end;
                     uint64_t pending_fb_probe_sig = 0ULL;
-                    // Multiple backed color targets with in-place updates would
-                    // reload and store all attachments on every touched tile.
-                    // Use SYSMEM before recording the GMEM body. It installs
-                    // fetch descriptors and preserves raster order per draw.
-                    if (!preferGmem1x && limits.chip_id == NM_ADRENO725_CHIP_ID &&
-                        rp.render_mode == NM_RENDER_MODE_GMEM && rp.sample_count <= 1u &&
-                        rp.color_count > 1u && !rp.has_depth_stencil && rp.reserved <= 1u &&
-                        resolve_mask == 0u && facts.draws && can_fallback_to_sysmem(rp)) {
-                        unsigned active = 0;
-                        bool updates_color = false;
-                        for (uint32_t k = 0; k < rp.color_count; ++k) {
-                            const auto &att = rp.colors[k];
-                            if (att.pixel_format == NM_FMT_NONE) continue;
-                            ++active;
-                            if (att.load_action == NM_LOAD_ACTION_LOAD &&
-                                att.store_action == NM_STORE_ACTION_STORE) updates_color = true;
-                        }
-                        if (active > 1u && updates_color) rp.render_mode = NM_RENDER_MODE_SYSMEM;
-                    }
                     if (rp.render_mode == NM_RENDER_MODE_GMEM) {
                         // Phase 3 Layer 2/5/7: A740 GMEM Binning & Resolve multi-tile pass (1..8 MRTs,
                         // MSAA 2x/4x with BLIT_EVENT_STORE fast resolve OR Mesa store_cp_blit)!
@@ -4496,6 +4457,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                 // SYSMEM so consecutive blur passes run back-to-back in 1 MiB CCU + 1 MiB LLCC.
                                 const bool a725_few_draw_filter_early =
                                     limits.chip_id == NM_ADRENO725_CHIP_ID &&
+                                    rp.color_count == 1u && !any_load &&
                                     !has_scissor_cmd &&
                                     !rp.has_depth_stencil &&
                                     (plan.total_tiles > 1u) &&
@@ -5682,7 +5644,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                         // Distinguish general mid-pass barriers (memoryBarrierWithScope: /
                         // textureBarrier -> SYSMEM) from OPT-NM1 FB-fetch-only barriers
                         // (inline_args[0] == 1 -> stays in GMEM + IB2 via SB6_FS_TEX!).
-                        const auto merged = cur_end_ci == end_ci ? facts : inspect_pass(ci, cur_end_ci, true, rp);
+                        const auto merged = cur_end_ci == end_ci ? facts : inspect_pass(ci, cur_end_ci, true);
                         const bool has_general_midpass_barrier = merged.general_barrier;
                         const bool has_fb_fetch_barrier = merged.fb_barriers != 0;
                         const bool first_fb_draw_has_prior_barrier = !merged.fb_before_barrier;
@@ -6189,7 +6151,8 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                             !post_has_transient_color &&
                             !post_has_memoryless_ds;
                         const bool a725_few_draw_filter_post =
-                            is_a725_post_chip &&
+                            is_a725_post_chip && !merged.scissor &&
+                            rp.color_count == 1u && rp.colors[0].load_action != NM_LOAD_ACTION_LOAD &&
                             !preferGmem1x &&
                             (rp.sample_count ? rp.sample_count : 1u) == 1u &&
                             !is_fb_fetch_pass &&
@@ -7382,29 +7345,18 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                 st = emit_gmem_concurrent_br_done(writer);
                                 if (st != NM_EMIT_OK) return st;
                             }
-                            // Keep CCU in GMEM mode across consecutive non-LRZ/non-VSC/non-OQ GMEM passes
-                            // on Adreno 725 to eliminate GMEM->SYSMEM->GMEM CCU mode ping-pong; otherwise
-                            // emit the full GMEM pass epilogue (CACHE_FLUSH7 + CCU clean/inv + WFI).
-                            const bool chain_next_gmem =
-                                (limits.chip_id == NM_ADRENO725_CHIP_ID) &&
-                                !gmem_lrz_was_active && !gmem_has_oq && !gmem_hoisted_signal_fence && !run_hw_vsc &&
-                                (cur_end_ci + 1u < hdr.command_count) &&
-                                (commands[cur_end_ci + 1u].opcode == NM_CMD_BEGIN_PASS);
-                            if (chain_next_gmem) {
-                                st = emit_gmem_inter_pass_sync(writer);
+                            // Always emit full GMEM pass epilogue (CACHE_FLUSH7 + CCU clean/inv + WFI)
+                            // on all chips so UCHE/SSBO/image writes stay coherent across
+                            // pass boundaries even if the next pass demotes to SYSMEM or splits segments.
+                            st = emit_gmem_pass_epilogue(writer);
+                            if (st != NM_EMIT_OK) return st;
+                            if (gmem_has_oq) {
+                                st = emit_oq_epilogue(writer, limits.oq_scratch_va, cur_pass_oq.vis_buf_va,
+                                                      cur_pass_oq.vis_accumulate, cur_pass_oq.slots.data(),
+                                                      static_cast<uint32_t>(cur_pass_oq.slots.size()));
                                 if (st != NM_EMIT_OK) return st;
-                                gmem_ccu_active = true;
-                            } else {
-                                st = emit_gmem_pass_epilogue(writer);
-                                if (st != NM_EMIT_OK) return st;
-                                if (gmem_has_oq) {
-                                    st = emit_oq_epilogue(writer, limits.oq_scratch_va, cur_pass_oq.vis_buf_va,
-                                                          cur_pass_oq.vis_accumulate, cur_pass_oq.slots.data(),
-                                                          static_cast<uint32_t>(cur_pass_oq.slots.size()));
-                                    if (st != NM_EMIT_OK) return st;
-                                }
-                                gmem_ccu_active = false;
                             }
+                            gmem_ccu_active = false;
                             if (gmem_hoisted_signal_fence) {
                                 BarrierOriginScope origin(writer, NmBarrierOrigin::Fence);
                                 st = writer.emit_a740_barrier(true, true, !gmem_ccu_active);

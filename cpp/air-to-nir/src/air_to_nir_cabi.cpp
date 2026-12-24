@@ -154,7 +154,7 @@ std::string json_escape_ident(const std::string &s) {
 // reads: MTLB slice SHA-256, function name, semantic flags, local size and FC bytes. No paths or
 // other host data. Requests with linked/stitched/VFT functions are skipped (a manifest cannot
 // reproduce them).
-[[maybe_unused]] void maybe_log_fc_harvest(const NmAirCompileRequest *req,
+void maybe_log_fc_harvest(const NmAirCompileRequest *req,
                           const nm::air::MtlbArchive &arc,
                           const std::string &fn_name) {
     const char *log_path = std::getenv("NM_AIR_HARVEST_FC_LOG");
@@ -617,9 +617,11 @@ const char *nm_air_compiler_revision(void) {
             return e && e[0] != '\0' && e[0] != '0';
         };
         // Keep default revision tag compact (< 180 bytes) so air_cache files stay well under limits.
-        // v127: propagate iadd/ishl/const-imul bounds in opt_lower_addr_imul_to_24bit and flatten
-        // diamond store_shared(ro_ssbo|0) into speculatable isam.v + bcsel + single store_shared.
-        std::string tag = "air-to-nir-v127-tp248-a725-tpcap" + std::to_string(fstpcap) +
+        // v128: extend UBO compute specialization reflection to constant-step small loop bounds
+        // (e.g. descriptor_size, conv diameter, depthwise/pooling kernel_width & kernel_height).
+        // v129: compute LICM for dominating read-only buffer loads + split heavy shared vec4 loads.
+        // v130: promote uniform dynamic-offset read-only compute SSBOs to UBO (ldc.u).
+        std::string tag = "air-to-nir-v135-tp248-a725-tpcap" + std::to_string(fstpcap) +
                           "-w128r" + std::to_string(w128_cap) + "mw" + std::to_string(w128_minw) +
                           "w4i" + std::to_string(w128_w4i);
         if (force_fine_deriv) tag += "-finederiv";
@@ -632,6 +634,8 @@ const char *nm_air_compiler_revision(void) {
         if (env_off("NM_AIR_ADDR_IMUL24")) tag += "-noimul24";
         if (env_off("NM_AIR_SINK_LOOP_SFU")) tag += "-nosinksfu";
         if (env_off("NM_AIR_UBO_DIV_SPEC")) tag += "-noubodiv";
+        if (env_off("NM_AIR_UBO_LOOP_SPEC")) tag += "-nouboloop";
+        if (env_off("NM_AIR_CS_SIMD32")) tag += "-nosimd32";
         if (env_off("NM_AIR_PROMOTE_RO_SSBO_TO_UBO")) tag += "-noroubo";
         if (env_off("NM_AIR_SMALL_TPG_SINGLE")) tag += "-nosmtpg";
         if (env_off("NM_AIR_CS_SINGLE_LOW_OCC")) tag += "-nolowocc";
@@ -2704,6 +2708,8 @@ NmAirStatus nm_air_compile(NmAirCompiler *compiler,
         return NM_AIR_ERR_OUT_OF_MEMORY;
     }
 
+    if (!req->global_addr_buffer_mask && !req->ubo_spec_count)
+        maybe_log_fc_harvest(req, arc, target_fn);
     return NM_AIR_OK;
 }
 

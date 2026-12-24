@@ -126,6 +126,31 @@ extern "C" BOOL nm_v2_host_test_emit_last_batch_pm4(id<MTLDevice> device,
                                                     uint32_t *outWords,
                                                     uint32_t maxWords,
                                                     uint32_t *outWordCount);
+extern "C" void nm_v2_binary_archive_diag_stats(uint64_t *outCompileCount,
+                                                uint64_t *outArchiveHits,
+                                                uint64_t *outArchiveMisses,
+                                                uint64_t *outFailOnMissCount);
+extern "C" BOOL nm_v2_host_test_vsc_binning_vs_eligible(id<MTLFunction> fullVs, id<MTLFunction> binVs);
+extern "C" id<MTLFunction> nm_v2_host_test_make_binning_probe_vs(id<MTLDevice> device,
+                                                                 uint32_t ir3Bytes,
+                                                                 uint32_t immBytes,
+                                                                 uint32_t constantDataSize,
+                                                                 int32_t constsUboIdx,
+                                                                 uint32_t constlenVec4s,
+                                                                 BOOL usesBufferVaTable);
+extern "C" BOOL nm_v2_host_test_validate_fc_declared_type(id<MTLDevice> device,
+                                                          uint32_t idx,
+                                                          MTLDataType declaredType,
+                                                          MTLDataType providedType,
+                                                          NSError **error);
+extern "C" id<MTLFunction> nm_v2_host_test_make_lazy_synthetic_function(id<MTLDevice> device,
+                                                                        NSString *name,
+                                                                        MTLFunctionType fnType,
+                                                                        NSData *sourcePayload,
+                                                                        MTLFunctionConstantValues *fcv);
+extern "C" BOOL nm_v2_host_test_merge_binary_archives(id<MTLBinaryArchive> arcA,
+                                                      id<MTLBinaryArchive> arcB,
+                                                      NSURL *outUrl);
 
 static bool nmv2_test_selected(const char *name) {
     const char *filter = getenv("NMV2_OBJC_TEST_FILTER");
@@ -327,6 +352,7 @@ static void test_device_capability_answers(id<MTLDevice> dev) {
     }
 
     NMV2_CAP_CHECK([dev queryTimestampFrequency] == 1000000000ULL);
+    NMV2_CAP_CHECK(getBool("supportsBinaryArchives"));
     NMV2_CAP_CHECK(getBool("supportsArgumentBuffers"));
     NMV2_CAP_CHECK(getBool("areBarycentricCoordsSupported"));
     NMV2_CAP_CHECK(getBool("supportsShaderBarycentricCoordinates"));
@@ -6037,6 +6063,571 @@ static void test_tier2_null_desc_gpu_handle_and_heap_cs_only_tiled63(id<MTLDevic
     printf("PASS: NMV2Texture::gpuHandle == gpuResourceID._impl + compute-only MTLHeap defaults to TILED_6_3\n");
 }
 
+static void test_binary_archives_arc01_to_arc06(id<MTLDevice> dev) {
+    NSString *tmpRoot = [NSTemporaryDirectory()
+        stringByAppendingPathComponent:[NSString stringWithFormat:@"nmv2-arc-test-%d-%llu",
+                                                                  (int)getpid(),
+                                                                  (unsigned long long)nmv2_now_ns()]];
+    NSFileManager *fm = [NSFileManager defaultManager];
+    assert([fm createDirectoryAtPath:tmpRoot withIntermediateDirectories:YES attributes:nil error:nil]);
+
+    auto makeSrc = [](const char *tag) -> NSData * {
+        return [NSData dataWithBytes:tag length:strlen(tag)];
+    };
+    auto makeVertexDesc = [](MTLVertexFormat fmt, NSUInteger offset, NSUInteger stride,
+                             MTLVertexStepFunction stepFn) -> MTLVertexDescriptor * {
+        MTLVertexDescriptor *vd = [MTLVertexDescriptor vertexDescriptor];
+        vd.attributes[0].format = fmt;
+        vd.attributes[0].offset = offset;
+        vd.attributes[0].bufferIndex = 0;
+        vd.layouts[0].stride = stride;
+        vd.layouts[0].stepFunction = stepFn;
+        vd.layouts[0].stepRate = (stepFn == MTLVertexStepFunctionConstant) ? 0 : 1;
+        return vd;
+    };
+    auto makeFc = [](uint32_t val) -> MTLFunctionConstantValues * {
+        MTLFunctionConstantValues *cv = [[MTLFunctionConstantValues alloc] init];
+        [cv setConstantValue:&val type:MTLDataTypeUInt atIndex:0];
+        return cv;
+    };
+    auto readDiag = [](uint64_t &c, uint64_t &h, uint64_t &m, uint64_t &f) {
+        nm_v2_binary_archive_diag_stats(&c, &h, &m, &f);
+    };
+
+    // Capability & unsupported protocol methods return explicit MTLBinaryArchiveDomain NSError.
+    assert(((BOOL (*)(id, SEL))objc_msgSend)(dev, sel_registerName("supportsBinaryArchives")) == YES);
+    MTLBinaryArchiveDescriptor *emptyDesc = [[MTLBinaryArchiveDescriptor alloc] init];
+    NSError *err = nil;
+    id<MTLBinaryArchive> arc = [dev newBinaryArchiveWithDescriptor:emptyDesc error:&err];
+    assert(arc != nil && err == nil);
+    assert(arc.device == dev);
+    arc.label = @"arc-unit-test";
+    assert([arc.label isEqualToString:@"arc-unit-test"]);
+    {
+        NSError *uErr = nil;
+        MTLTileRenderPipelineDescriptor *tileDesc = [[MTLTileRenderPipelineDescriptor alloc] init];
+        assert(![arc addTileRenderPipelineFunctionsWithDescriptor:tileDesc error:&uErr]);
+        assert(uErr != nil && [uErr.domain isEqualToString:MTLBinaryArchiveDomain]);
+        uErr = nil;
+        MTLFunctionDescriptor *fnDesc = [MTLFunctionDescriptor functionDescriptor];
+        fnDesc.name = @"unsupported_fn";
+        id<MTLLibrary> dummyLib = (id<MTLLibrary>)[[objc_getClass("NMV2Library") alloc] init];
+        assert(![arc addFunctionWithDescriptor:fnDesc library:dummyLib error:&uErr]);
+        assert(uErr != nil && [uErr.domain isEqualToString:MTLBinaryArchiveDomain]);
+    }
+
+    // ARC-01: Cold compile + addRenderPipelineFunctions + addComputePipelineFunctions + serializeToURL.
+    NSData *vsSrc = makeSrc("nmba-vs-shader-v1");
+    NSData *fsSrc = makeSrc("nmba-fs-shader-v1");
+    NSData *csSrc = makeSrc("nmba-cs-shader-v1");
+    id<MTLFunction> vs1 = nm_v2_host_test_make_lazy_synthetic_function(dev, @"arc_vs", MTLFunctionTypeVertex, vsSrc, makeFc(1u));
+    id<MTLFunction> fs1 = nm_v2_host_test_make_lazy_synthetic_function(dev, @"arc_fs", MTLFunctionTypeFragment, fsSrc, makeFc(7u));
+    id<MTLFunction> cs1 = nm_v2_host_test_make_lazy_synthetic_function(dev, @"arc_cs", MTLFunctionTypeKernel, csSrc, makeFc(3u));
+
+    MTLRenderPipelineDescriptor *rpd = [[MTLRenderPipelineDescriptor alloc] init];
+    rpd.label = @"arc01-render";
+    rpd.vertexFunction = vs1;
+    rpd.fragmentFunction = fs1;
+    rpd.vertexDescriptor = makeVertexDesc(MTLVertexFormatFloat4, 0, 16, MTLVertexStepFunctionPerVertex);
+    rpd.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
+    rpd.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
+    rpd.rasterSampleCount = 1;
+
+    MTLRenderPipelineDescriptor *rpdDepthOnly = [[MTLRenderPipelineDescriptor alloc] init];
+    rpdDepthOnly.vertexFunction = vs1;
+    rpdDepthOnly.fragmentFunction = nil;
+    rpdDepthOnly.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
+
+    MTLComputePipelineDescriptor *cpd = [[MTLComputePipelineDescriptor alloc] init];
+    cpd.label = @"arc01-compute";
+    cpd.computeFunction = cs1;
+
+    uint64_t c0 = 0, h0 = 0, m0 = 0, f0 = 0;
+    uint64_t c1 = 0, h1 = 0, m1 = 0, f1 = 0;
+    readDiag(c0, h0, m0, f0);
+    assert([arc addRenderPipelineFunctionsWithDescriptor:rpd error:&err] && err == nil);
+    assert([arc addRenderPipelineFunctionsWithDescriptor:rpdDepthOnly error:&err] && err == nil);
+    assert([arc addComputePipelineFunctionsWithDescriptor:cpd error:&err] && err == nil);
+    readDiag(c1, h1, m1, f1);
+    assert(c1 > c0); // cold compiles occurred
+    // Duplicate insertion is silently accepted with 0 additional compiles.
+    assert([arc addRenderPipelineFunctionsWithDescriptor:rpd error:&err] && err == nil);
+    assert([arc addComputePipelineFunctionsWithDescriptor:cpd error:&err] && err == nil);
+    uint64_t cDup = 0, hDup = 0, mDup = 0, fDup = 0;
+    readDiag(cDup, hDup, mDup, fDup);
+    assert(cDup == c1);
+
+    NSURL *arcUrl = [NSURL fileURLWithPath:[tmpRoot stringByAppendingPathComponent:@"arc01.nmba"]];
+    assert([arc serializeToURL:arcUrl error:&err] && err == nil);
+    assert([fm fileExistsAtPath:arcUrl.path]);
+    // Verify no .tmp files left behind.
+    for (NSString *entry in [fm contentsOfDirectoryAtPath:tmpRoot error:nil]) {
+        assert(![entry hasSuffix:@".tmp"]);
+    }
+
+    // ARC-02: Reload archive from URL, build fresh uncompiled functions, assert hit with 0 compiles.
+    MTLBinaryArchiveDescriptor *loadDesc = [[MTLBinaryArchiveDescriptor alloc] init];
+    loadDesc.url = arcUrl;
+    id<MTLBinaryArchive> loadedArc = [dev newBinaryArchiveWithDescriptor:loadDesc error:&err];
+    assert(loadedArc != nil && err == nil);
+
+    MTLRenderPipelineDescriptor *rpdWarm = [rpd copy];
+    rpdWarm.vertexFunction = nm_v2_host_test_make_lazy_synthetic_function(dev, @"arc_vs", MTLFunctionTypeVertex, vsSrc, makeFc(1u));
+    rpdWarm.fragmentFunction = nm_v2_host_test_make_lazy_synthetic_function(dev, @"arc_fs", MTLFunctionTypeFragment, fsSrc, makeFc(7u));
+    rpdWarm.binaryArchives = @[loadedArc];
+
+    MTLComputePipelineDescriptor *cpdWarm = [cpd copy];
+    cpdWarm.computeFunction = nm_v2_host_test_make_lazy_synthetic_function(dev, @"arc_cs", MTLFunctionTypeKernel, csSrc, makeFc(3u));
+    cpdWarm.binaryArchives = @[loadedArc];
+
+    readDiag(c0, h0, m0, f0);
+    id<MTLRenderPipelineState> rpso = [dev newRenderPipelineStateWithDescriptor:rpdWarm
+                                                                        options:MTLPipelineOptionNone
+                                                                     reflection:nil
+                                                                          error:&err];
+    assert(rpso != nil && err == nil);
+    id<MTLComputePipelineState> cpso = [dev newComputePipelineStateWithDescriptor:cpdWarm
+                                                                          options:MTLPipelineOptionNone
+                                                                       reflection:nil
+                                                                            error:&err];
+    assert(cpso != nil && err == nil);
+    readDiag(c1, h1, m1, f1);
+    assert(c1 == c0);         // ZERO compiler invocations!
+    assert(h1 == h0 + 2u);    // Both Render & Compute hit archive!
+
+    // ARC-03: MTLPipelineOptionFailOnBinaryArchiveMiss strict miss vs hit.
+    id<MTLBinaryArchive> emptyArc = [dev newBinaryArchiveWithDescriptor:emptyDesc error:&err];
+    assert(emptyArc != nil && err == nil);
+    MTLRenderPipelineDescriptor *rpdMiss = [rpdWarm copy];
+    rpdMiss.binaryArchives = @[emptyArc];
+    MTLComputePipelineDescriptor *cpdMiss = [cpdWarm copy];
+    cpdMiss.binaryArchives = @[emptyArc];
+
+    readDiag(c0, h0, m0, f0);
+    err = nil;
+    assert([dev newRenderPipelineStateWithDescriptor:rpdMiss
+                                             options:MTLPipelineOptionFailOnBinaryArchiveMiss
+                                          reflection:nil
+                                               error:&err] == nil);
+    assert(err != nil && [err.domain isEqualToString:MTLBinaryArchiveDomain]);
+    err = nil;
+    assert([dev newComputePipelineStateWithDescriptor:cpdMiss
+                                              options:MTLPipelineOptionFailOnBinaryArchiveMiss
+                                           reflection:nil
+                                                error:&err] == nil);
+    assert(err != nil && [err.domain isEqualToString:MTLBinaryArchiveDomain]);
+    err = nil;
+    assert([dev newComputePipelineStateWithFunction:cpdMiss.computeFunction
+                                            options:MTLPipelineOptionFailOnBinaryArchiveMiss
+                                         reflection:nil
+                                              error:&err] == nil);
+    assert(err != nil && [err.domain isEqualToString:MTLBinaryArchiveDomain]);
+    readDiag(c1, h1, m1, f1);
+    assert(c1 == c0);          // ZERO compiles on miss!
+    assert(f1 == f0 + 3u);
+
+    // Hit with MTLPipelineOptionFailOnBinaryArchiveMiss succeeds with 0 compiles (including depth-only!).
+    MTLRenderPipelineDescriptor *rpdDepthWarm = [rpdDepthOnly copy];
+    rpdDepthWarm.vertexFunction = nm_v2_host_test_make_lazy_synthetic_function(dev, @"arc_vs", MTLFunctionTypeVertex, vsSrc, makeFc(1u));
+    rpdDepthWarm.binaryArchives = @[loadedArc];
+    readDiag(c0, h0, m0, f0);
+    err = nil;
+    assert([dev newRenderPipelineStateWithDescriptor:rpdWarm
+                                             options:MTLPipelineOptionFailOnBinaryArchiveMiss
+                                          reflection:nil
+                                               error:&err] != nil && err == nil);
+    assert([dev newRenderPipelineStateWithDescriptor:rpdDepthWarm
+                                             options:MTLPipelineOptionFailOnBinaryArchiveMiss
+                                          reflection:nil
+                                               error:&err] != nil && err == nil);
+    assert([dev newComputePipelineStateWithDescriptor:cpdWarm
+                                              options:MTLPipelineOptionFailOnBinaryArchiveMiss
+                                           reflection:nil
+                                                error:&err] != nil && err == nil);
+    readDiag(c1, h1, m1, f1);
+    assert(c1 == c0);
+    assert(h1 == h0 + 3u);
+
+    // ARC-04: Corrupt / truncated / garbage / Apple MTLB / wrong ABI / cross-chip rejection + multi-chip isolation.
+    NSData *goodBytes = [NSData dataWithContentsOfURL:arcUrl];
+    assert(goodBytes.length >= 64u);
+    auto assertRejectFile = [&](NSData *badData, NSString *fname) {
+        NSURL *u = [NSURL fileURLWithPath:[tmpRoot stringByAppendingPathComponent:fname]];
+        assert([badData writeToURL:u atomically:YES]);
+        MTLBinaryArchiveDescriptor *bd = [[MTLBinaryArchiveDescriptor alloc] init];
+        bd.url = u;
+        NSError *bErr = nil;
+        id<MTLBinaryArchive> badArc = [dev newBinaryArchiveWithDescriptor:bd error:&bErr];
+        assert(badArc == nil && bErr != nil && [bErr.domain isEqualToString:MTLBinaryArchiveDomain]);
+        assert(bErr.code == MTLBinaryArchiveErrorInvalidFile);
+    };
+    // Truncated
+    assertRejectFile([goodBytes subdataWithRange:NSMakeRange(0, 32)], @"trunc32.nmba");
+    assertRejectFile([goodBytes subdataWithRange:NSMakeRange(0, goodBytes.length - 1)], @"trunc_last.nmba");
+    // Garbage / Apple MTLB header
+    assertRejectFile(makeSrc("MTLB\x01\x00\x00\x00not-a-nativemetal-binary-archive-payload-padding-0000000000000000"), @"apple_mtlb.nmba");
+    assertRejectFile(makeSrc("random-garbage-bytes"), @"garbage.nmba");
+    // Bit flip inside payload (breaks SHA-256)
+    {
+        NSMutableData *flipped = [goodBytes mutableCopy];
+        ((uint8_t *)flipped.mutableBytes)[flipped.length - 5] ^= 0x5Au;
+        assertRejectFile(flipped, @"bitflip.nmba");
+    }
+    // Wrong format version (header[8..11])
+    {
+        NSMutableData *badVer = [goodBytes mutableCopy];
+        uint32_t v99 = 99u;
+        memcpy((uint8_t *)badVer.mutableBytes + 8, &v99, 4);
+        assertRejectFile(badVer, @"badver.nmba");
+    }
+    // Wrong compiler ABI version (header[20..23] + recompute SHA-256 to prove ABI check rejects even valid SHA)
+    {
+        NSMutableData *badAbi = [goodBytes mutableCopy];
+        uint8_t *raw = (uint8_t *)badAbi.mutableBytes;
+        const uint32_t fakeAbi = 0xDEADBEEFu;
+        memcpy(raw + 20, &fakeAbi, 4);
+        // Also patch index entries' compiler_abi_version (metaBytes at offset 28)
+        uint32_t entryCnt = 0u, metaBytes = 0u;
+        memcpy(&entryCnt, raw + 24, 4);
+        memcpy(&metaBytes, raw + 28, 4);
+        const size_t idxStart = 64u + metaBytes;
+        for (uint32_t ei = 0u; ei < entryCnt; ++ei) {
+            memcpy(raw + idxStart + ei * 96u + 36u, &fakeAbi, 4);
+        }
+        CC_SHA256_CTX ctx;
+        CC_SHA256_Init(&ctx);
+        CC_SHA256_Update(&ctx, raw, 32);
+        CC_SHA256_Update(&ctx, raw + 64, (CC_LONG)(badAbi.length - 64));
+        CC_SHA256_Final(raw + 32, &ctx);
+        assertRejectFile(badAbi, @"badabi.nmba");
+    }
+    // Cross-chip isolation: A740 archive opened on A750 and A830 MUST be rejected!
+    const uint32_t origChip = nm_v2_host_test_set_chip_id(dev, NM_ADRENO750_CHIP_ID);
+    {
+        NSError *cErr = nil;
+        assert([dev newBinaryArchiveWithDescriptor:loadDesc error:&cErr] == nil);
+        assert(cErr != nil && [cErr.domain isEqualToString:MTLBinaryArchiveDomain]);
+    }
+    nm_v2_host_test_set_chip_id(dev, 0x44050001u /* Adreno 830 */);
+    {
+        NSError *cErr = nil;
+        assert([dev newBinaryArchiveWithDescriptor:loadDesc error:&cErr] == nil);
+        assert(cErr != nil && [cErr.domain isEqualToString:MTLBinaryArchiveDomain]);
+    }
+    // Multi-chip archive (A740 + A750): A750 hits only A750 entry and strictly misses A740-only entry;
+    // A830 strictly rejects the A740+A750 archive!
+    nm_v2_host_test_set_chip_id(dev, NM_ADRENO750_CHIP_ID);
+    id<MTLBinaryArchive> arc750 = [dev newBinaryArchiveWithDescriptor:emptyDesc error:&err];
+    assert(arc750 != nil && err == nil);
+    NSData *cs750Src = makeSrc("nmba-cs-a750-only-v1");
+    MTLComputePipelineDescriptor *cpd750 = [[MTLComputePipelineDescriptor alloc] init];
+    cpd750.computeFunction = nm_v2_host_test_make_lazy_synthetic_function(dev, @"arc_cs_750", MTLFunctionTypeKernel, cs750Src, nil);
+    assert([arc750 addComputePipelineFunctionsWithDescriptor:cpd750 error:&err] && err == nil);
+
+    NSURL *multiUrl = [NSURL fileURLWithPath:[tmpRoot stringByAppendingPathComponent:@"multi_740_750.nmba"]];
+    assert(nm_v2_host_test_merge_binary_archives(arc, arc750, multiUrl));
+
+    MTLBinaryArchiveDescriptor *multiDesc = [[MTLBinaryArchiveDescriptor alloc] init];
+    multiDesc.url = multiUrl;
+    id<MTLBinaryArchive> multiOn750 = [dev newBinaryArchiveWithDescriptor:multiDesc error:&err];
+    assert(multiOn750 != nil && err == nil);
+    // On A750: A750 pipeline hits with 0 compiles.
+    MTLComputePipelineDescriptor *cpd750Warm = [[MTLComputePipelineDescriptor alloc] init];
+    cpd750Warm.computeFunction = nm_v2_host_test_make_lazy_synthetic_function(dev, @"arc_cs_750", MTLFunctionTypeKernel, cs750Src, nil);
+    cpd750Warm.binaryArchives = @[multiOn750];
+    readDiag(c0, h0, m0, f0);
+    assert([dev newComputePipelineStateWithDescriptor:cpd750Warm
+                                              options:MTLPipelineOptionFailOnBinaryArchiveMiss
+                                           reflection:nil
+                                                error:&err] != nil && err == nil);
+    readDiag(c1, h1, m1, f1);
+    assert(c1 == c0 && h1 == h0 + 1u);
+    // On A750: A740-only pipeline MUST MISS (never load A740 machine code on A750!).
+    MTLComputePipelineDescriptor *cpd740On750 = [cpdWarm copy];
+    cpd740On750.binaryArchives = @[multiOn750];
+    err = nil;
+    assert([dev newComputePipelineStateWithDescriptor:cpd740On750
+                                              options:MTLPipelineOptionFailOnBinaryArchiveMiss
+                                           reflection:nil
+                                                error:&err] == nil && err != nil);
+    // On A830: A740+A750 archive has 0 A830 entries -> strictly rejected!
+    nm_v2_host_test_set_chip_id(dev, 0x44050001u);
+    err = nil;
+    assert([dev newBinaryArchiveWithDescriptor:multiDesc error:&err] == nil && err != nil);
+    nm_v2_host_test_set_chip_id(dev, origChip);
+
+    // ARC-05: Key sensitivity — FC, VertexDescriptor, PixelFormat, SampleCount each produce distinct keys;
+    // changing label only still hits!
+    {
+        MTLRenderPipelineDescriptor *sameLabelDiff = [rpdWarm copy];
+        sameLabelDiff.label = @"different-debug-label-still-hits";
+        readDiag(c0, h0, m0, f0);
+        err = nil;
+        assert([dev newRenderPipelineStateWithDescriptor:sameLabelDiff
+                                                 options:MTLPipelineOptionFailOnBinaryArchiveMiss
+                                              reflection:nil
+                                                   error:&err] != nil && err == nil);
+        readDiag(c1, h1, m1, f1);
+        assert(c1 == c0 && h1 == h0 + 1u);
+    }
+    auto assertMissRender = [&](MTLRenderPipelineDescriptor *d) {
+        NSError *mErr = nil;
+        uint64_t bc = 0, bh = 0, bm = 0, bf = 0;
+        uint64_t ac = 0, ah = 0, am = 0, af = 0;
+        readDiag(bc, bh, bm, bf);
+        id<MTLRenderPipelineState> p = [dev newRenderPipelineStateWithDescriptor:d
+                                                                         options:MTLPipelineOptionFailOnBinaryArchiveMiss
+                                                                      reflection:nil
+                                                                           error:&mErr];
+        readDiag(ac, ah, am, af);
+        assert(p == nil && mErr != nil && ac == bc && af == bf + 1u);
+    };
+    // 1. Different Function Constant value
+    {
+        MTLRenderPipelineDescriptor *d = [rpdWarm copy];
+        d.fragmentFunction = nm_v2_host_test_make_lazy_synthetic_function(dev, @"arc_fs", MTLFunctionTypeFragment, fsSrc, makeFc(99u));
+        assertMissRender(d);
+    }
+    // 2. Different Vertex Descriptor (format / stride / stepFunction)
+    {
+        MTLRenderPipelineDescriptor *d = [rpdWarm copy];
+        d.vertexDescriptor = makeVertexDesc(MTLVertexFormatFloat2, 0, 8, MTLVertexStepFunctionPerVertex);
+        assertMissRender(d);
+        MTLRenderPipelineDescriptor *d2 = [rpdWarm copy];
+        d2.vertexDescriptor = makeVertexDesc(MTLVertexFormatFloat4, 0, 16, MTLVertexStepFunctionPerInstance);
+        assertMissRender(d2);
+    }
+    // 3. Different Color / Depth Pixel Format & Blend
+    {
+        MTLRenderPipelineDescriptor *d = [rpdWarm copy];
+        d.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA16Float;
+        assertMissRender(d);
+        MTLRenderPipelineDescriptor *d2 = [rpdWarm copy];
+        d2.colorAttachments[0].blendingEnabled = YES;
+        assertMissRender(d2);
+        MTLRenderPipelineDescriptor *d3 = [rpdWarm copy];
+        d3.depthAttachmentPixelFormat = MTLPixelFormatInvalid;
+        assertMissRender(d3);
+    }
+    // 4. Different Sample Count (1 vs 4)
+    {
+        MTLRenderPipelineDescriptor *d = [rpdWarm copy];
+        d.rasterSampleCount = 4;
+        assertMissRender(d);
+    }
+
+    // ARC-06: Multi-threaded concurrent add* + serializeToURL: + concurrent reload/lookup (ASan/UBSan clean).
+    id<MTLBinaryArchive> concArc = [dev newBinaryArchiveWithDescriptor:emptyDesc error:&err];
+    assert(concArc != nil && err == nil);
+    NSURL *concUrl = [NSURL fileURLWithPath:[tmpRoot stringByAppendingPathComponent:@"concurrent.nmba"]];
+    // Seed 1 entry so initial file exists for concurrent readers.
+    assert([concArc addComputePipelineFunctionsWithDescriptor:cpd error:&err] && err == nil);
+    assert([concArc serializeToURL:concUrl error:&err] && err == nil);
+
+    dispatch_group_t grp = dispatch_group_create();
+    dispatch_queue_t q = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
+    std::atomic<uint32_t> concFailures{0};
+    std::atomic<uint32_t> *concFailuresPtr = &concFailures;
+    for (int t = 0; t < 8; ++t) {
+        dispatch_group_async(grp, q, ^{
+            @autoreleasepool {
+                for (int i = 0; i < 6; ++i) {
+                    NSString *cname = [NSString stringWithFormat:@"conc_cs_t%d_i%d", t, i];
+                    NSData *csrc = makeSrc(cname.UTF8String);
+                    MTLComputePipelineDescriptor *cd = [[MTLComputePipelineDescriptor alloc] init];
+                    cd.computeFunction = nm_v2_host_test_make_lazy_synthetic_function(
+                        dev, cname, MTLFunctionTypeKernel, csrc, makeFc((uint32_t)(t * 100 + i)));
+                    NSError *tErr = nil;
+                    if (![concArc addComputePipelineFunctionsWithDescriptor:cd error:&tErr]) {
+                        concFailuresPtr->fetch_add(1u, std::memory_order_relaxed);
+                        continue;
+                    }
+                    if (![concArc serializeToURL:concUrl error:&tErr]) {
+                        concFailuresPtr->fetch_add(1u, std::memory_order_relaxed);
+                        continue;
+                    }
+                    MTLBinaryArchiveDescriptor *rd = [[MTLBinaryArchiveDescriptor alloc] init];
+                    rd.url = concUrl;
+                    id<MTLBinaryArchive> reloaded = [dev newBinaryArchiveWithDescriptor:rd error:&tErr];
+                    if (!reloaded) {
+                        concFailuresPtr->fetch_add(1u, std::memory_order_relaxed);
+                        continue;
+                    }
+                    // The seed compute pipeline MUST always be present and hit with 0 compiles!
+                    MTLComputePipelineDescriptor *seedCheck = [cpdWarm copy];
+                    seedCheck.binaryArchives = @[reloaded];
+                    if (![dev newComputePipelineStateWithDescriptor:seedCheck
+                                                            options:MTLPipelineOptionFailOnBinaryArchiveMiss
+                                                         reflection:nil
+                                                              error:&tErr]) {
+                        concFailuresPtr->fetch_add(1u, std::memory_order_relaxed);
+                    }
+                }
+            }
+        });
+    }
+    dispatch_group_wait(grp, DISPATCH_TIME_FOREVER);
+    assert(concFailures.load() == 0u);
+    for (NSString *entry in [fm contentsOfDirectoryAtPath:tmpRoot error:nil]) {
+        assert(![entry hasSuffix:@".tmp"]);
+    }
+
+    // Audit F-01: Adreno 750 VSC BinningVS eligibility enforces all 5 safety constraints.
+    {
+        id<MTLFunction> fullVs = nm_v2_host_test_make_binning_probe_vs(dev, 128u, 0u, 0u, -1, 16u, YES);
+        id<MTLFunction> goodBin = nm_v2_host_test_make_binning_probe_vs(dev, 64u, 0u, 0u, -1, 16u, YES);
+        assert(nm_v2_host_test_vsc_binning_vs_eligible(fullVs, goodBin) == YES);
+        // 1. Non-empty immWordsData rejected
+        id<MTLFunction> badImm = nm_v2_host_test_make_binning_probe_vs(dev, 64u, 16u, 0u, -1, 16u, YES);
+        assert(nm_v2_host_test_vsc_binning_vs_eligible(fullVs, badImm) == NO);
+        // 2. Non-zero constantDataSize rejected
+        id<MTLFunction> badCdata = nm_v2_host_test_make_binning_probe_vs(dev, 64u, 0u, 32u, -1, 16u, YES);
+        assert(nm_v2_host_test_vsc_binning_vs_eligible(fullVs, badCdata) == NO);
+        // 3. constsUboIdx >= 0 rejected
+        id<MTLFunction> badCubo = nm_v2_host_test_make_binning_probe_vs(dev, 64u, 0u, 0u, 0, 16u, YES);
+        assert(nm_v2_host_test_vsc_binning_vs_eligible(fullVs, badCubo) == NO);
+        // 4. constlenVec4s > fullVs->_constlenVec4s rejected
+        id<MTLFunction> badConstlen = nm_v2_host_test_make_binning_probe_vs(dev, 64u, 0u, 0u, -1, 20u, YES);
+        assert(nm_v2_host_test_vsc_binning_vs_eligible(fullVs, badConstlen) == NO);
+        // 5. usesBufferVaTable mismatch rejected
+        id<MTLFunction> badVaTbl = nm_v2_host_test_make_binning_probe_vs(dev, 64u, 0u, 0u, -1, 16u, NO);
+        assert(nm_v2_host_test_vsc_binning_vs_eligible(fullVs, badVaTbl) == NO);
+    }
+
+    // Audit F-02: Overlapping/aliased index (pOff, pLen) and non-zero payload on empty archive MUST be rejected
+    // even when header/entry SHA-256 digests are validly recomputed.
+    {
+        id<MTLBinaryArchive> oneArc = [dev newBinaryArchiveWithDescriptor:emptyDesc error:&err];
+        assert(oneArc != nil && err == nil);
+        assert([oneArc addComputePipelineFunctionsWithDescriptor:cpd error:&err] && err == nil);
+        NSURL *oneUrl = [NSURL fileURLWithPath:[tmpRoot stringByAppendingPathComponent:@"one_for_alias.nmba"]];
+        assert([oneArc serializeToURL:oneUrl error:&err] && err == nil);
+        NSData *oneRaw = [NSData dataWithContentsOfURL:oneUrl];
+        assert(oneRaw.length > 64u);
+        const uint8_t *src = (const uint8_t *)oneRaw.bytes;
+        uint32_t entryCnt = 0u, metaBytes = 0u;
+        memcpy(&entryCnt, src + 24, 4);
+        memcpy(&metaBytes, src + 28, 4);
+        assert(entryCnt == 1u);
+        const size_t idxOff = 64u + metaBytes;
+        const size_t payOff = idxOff + 96u;
+        const size_t payLen = oneRaw.length - payOff;
+        NSMutableData *aliased = [NSMutableData dataWithCapacity:(oneRaw.length + 96u)];
+        [aliased appendBytes:src length:idxOff];
+        [aliased appendBytes:(src + idxOff) length:96u];
+        uint8_t dupIdx[96];
+        memcpy(dupIdx, src + idxOff, 96u);
+        dupIdx[0] ^= 0xFFu;
+        [aliased appendBytes:dupIdx length:96u];
+        [aliased appendBytes:(src + payOff) length:payLen];
+        uint8_t *araw = (uint8_t *)aliased.mutableBytes;
+        const uint32_t two = 2u;
+        memcpy(araw + 24, &two, 4);
+        CC_SHA256_CTX ctx;
+        CC_SHA256_Init(&ctx);
+        CC_SHA256_Update(&ctx, araw, 32);
+        CC_SHA256_Update(&ctx, araw + 64, (CC_LONG)(aliased.length - 64));
+        CC_SHA256_Final(araw + 32, &ctx);
+        assertRejectFile(aliased, @"aliased_payload.nmba");
+
+        NSMutableData *emptyWithPayload = [NSMutableData dataWithBytes:src length:idxOff];
+        const uint8_t junk[16] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
+        [emptyWithPayload appendBytes:junk length:sizeof(junk)];
+        uint8_t *eraw = (uint8_t *)emptyWithPayload.mutableBytes;
+        const uint32_t zero = 0u;
+        memcpy(eraw + 24, &zero, 4);
+        CC_SHA256_Init(&ctx);
+        CC_SHA256_Update(&ctx, eraw, 32);
+        CC_SHA256_Update(&ctx, eraw + 64, (CC_LONG)(emptyWithPayload.length - 64));
+        CC_SHA256_Final(eraw + 32, &ctx);
+        assertRejectFile(emptyWithPayload, @"empty_trailing_payload.nmba");
+    }
+
+    // Audit F-04: Function Constant declared type validation rejects mismatched MTLDataType.
+    {
+        NSError *fcErr = nil;
+        assert(nm_v2_host_test_validate_fc_declared_type(dev, 0u, MTLDataTypeBool, MTLDataTypeBool, &fcErr) == YES);
+        assert(fcErr == nil);
+        assert(nm_v2_host_test_validate_fc_declared_type(dev, 0u, MTLDataTypeBool, MTLDataTypeFloat, &fcErr) == NO);
+        assert(fcErr != nil && [fcErr.domain isEqualToString:MTLLibraryErrorDomain]);
+        assert(fcErr.code == MTLLibraryErrorCompileFailure);
+    }
+
+    // Audit F-05: NMSB0001 synthetic stage decoder strictly rejects mismatched fnType even with valid SHA-256.
+    {
+        id<MTLBinaryArchive> oneArc = [dev newBinaryArchiveWithDescriptor:emptyDesc error:&err];
+        assert(oneArc != nil && err == nil);
+        assert([oneArc addComputePipelineFunctionsWithDescriptor:cpd error:&err] && err == nil);
+        NSURL *oneUrl = [NSURL fileURLWithPath:[tmpRoot stringByAppendingPathComponent:@"fn_type_probe.nmba"]];
+        assert([oneArc serializeToURL:oneUrl error:&err] && err == nil);
+        NSMutableData *mut = [[NSData dataWithContentsOfURL:oneUrl] mutableCopy];
+        uint8_t *raw = (uint8_t *)mut.mutableBytes;
+        uint32_t metaBytes = 0u;
+        memcpy(&metaBytes, raw + 28, 4);
+        const size_t idxOff = 64u + metaBytes;
+        const size_t payOff = idxOff + 96u;
+        uint64_t pLen = 0u;
+        memcpy(&pLen, raw + idxOff + 56u, 8);
+        const uint8_t kNmsb[8] = {'N', 'M', 'S', 'B', '0', '0', '0', '1'};
+        size_t nmsbPos = 0u;
+        for (size_t pos = payOff; pos + 16u <= payOff + (size_t)pLen; ++pos) {
+            if (memcmp(raw + pos, kNmsb, 8u) == 0) {
+                nmsbPos = pos;
+                break;
+            }
+        }
+        assert(nmsbPos > payOff);
+        uint32_t blobLen = 0u;
+        memcpy(&blobLen, raw + nmsbPos - 4u, 4u);
+        assert(blobLen >= 48u && nmsbPos + blobLen <= mut.length);
+        const uint32_t wrongFnType = (uint32_t)MTLFunctionTypeFragment;
+        memcpy(raw + nmsbPos + 12u, &wrongFnType, 4u);
+        CC_SHA256(raw + nmsbPos, (CC_LONG)(blobLen - 32u), raw + nmsbPos + blobLen - 32u);
+        CC_SHA256(raw + payOff, (CC_LONG)pLen, raw + idxOff + 64u);
+        CC_SHA256_CTX ctx;
+        CC_SHA256_Init(&ctx);
+        CC_SHA256_Update(&ctx, raw, 32);
+        CC_SHA256_Update(&ctx, raw + 64, (CC_LONG)(mut.length - 64));
+        CC_SHA256_Final(raw + 32, &ctx);
+
+        NSURL *badFnTypeUrl = [NSURL fileURLWithPath:[tmpRoot stringByAppendingPathComponent:@"bad_fntype.nmba"]];
+        assert([mut writeToURL:badFnTypeUrl atomically:YES]);
+        MTLBinaryArchiveDescriptor *bd = [[MTLBinaryArchiveDescriptor alloc] init];
+        bd.url = badFnTypeUrl;
+        err = nil;
+        id<MTLBinaryArchive> loadedBadFn = [dev newBinaryArchiveWithDescriptor:bd error:&err];
+        assert(loadedBadFn != nil && err == nil);
+        MTLComputePipelineDescriptor *cpdBadFn = [cpdWarm copy];
+        cpdBadFn.binaryArchives = @[loadedBadFn];
+        readDiag(c0, h0, m0, f0);
+        err = nil;
+        assert([dev newComputePipelineStateWithDescriptor:cpdBadFn
+                                                  options:MTLPipelineOptionFailOnBinaryArchiveMiss
+                                               reflection:nil
+                                                    error:&err] == nil);
+        assert(err != nil && [err.domain isEqualToString:MTLBinaryArchiveDomain]);
+        readDiag(c1, h1, m1, f1);
+        assert(c1 == c0 && f1 == f0 + 1u);
+    }
+
+    // Audit F-06: Long target filename (240 bytes, near APFS 255B NAME_MAX) serializes cleanly without ENAMETOOLONG.
+    {
+        NSMutableString *longName = [NSMutableString stringWithCapacity:240];
+        for (int i = 0; i < 235; ++i) [longName appendString:@"a"];
+        [longName appendString:@".nmba"];
+        NSURL *longUrl = [NSURL fileURLWithPath:[tmpRoot stringByAppendingPathComponent:longName]];
+        err = nil;
+        assert([arc serializeToURL:longUrl error:&err] && err == nil);
+        MTLBinaryArchiveDescriptor *ld = [[MTLBinaryArchiveDescriptor alloc] init];
+        ld.url = longUrl;
+        id<MTLBinaryArchive> reloadedLong = [dev newBinaryArchiveWithDescriptor:ld error:&err];
+        assert(reloadedLong != nil && err == nil);
+    }
+
+    [fm removeItemAtPath:tmpRoot error:nil];
+    printf("PASS: MTLBinaryArchive ARC-01..ARC-06 + Audit F-01..F-06 (roundtrip, 0-compile hit, FailOnBinaryArchiveMiss, corrupt/aliased/cross-chip/multi-chip, VSC BinningVS gate, FC type check, fnType check, long filename, 8-thread concurrency)\n");
+}
+
 int main() {
     // Enable opt-in volatile backing purge for host purgeable-state tests unless caller overrides.
     setenv("NATIVE_METAL_ENABLE_VOLATILE_PURGE", "1", 0);
@@ -6106,6 +6697,7 @@ int main() {
         NMV2_RUN_TEST(test_a740_shared_rt_ubwc_gate_small_slab_and_wc_iosurface, dev);
         NMV2_RUN_TEST(test_a740_scheduled_present_and_ios_feature_sets, dev);
         NMV2_RUN_TEST(test_tier2_null_desc_gpu_handle_and_heap_cs_only_tiled63, dev);
+        NMV2_RUN_TEST(test_binary_archives_arc01_to_arc06, dev);
         NMV2_RUN_TEST(bench_realtime_waiter_under_cpu_contention, dev);
     }
     printf("ALL NMV2 OBJC++ HOST RUNTIME TESTS PASSED\n");

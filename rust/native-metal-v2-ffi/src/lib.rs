@@ -610,6 +610,7 @@ struct DeviceInner {
     clean_roots_scratch: Vec<(NmResourceToken, Option<(u32, u64)>)>,
     scoped_imports_scratch: Vec<ScopedImportAccess>,
     scoped_idx_scratch: metal_plan::FxHashMap<u64, usize>,
+    seed_idx_scratch: metal_plan::FxHashMap<u64, Option<u32>>,
     lease_ancestors_scratch: Vec<(NmResourceToken, u32)>,
     /// Host-mock test inspection buffer holding the most recently committed frozen CommandBatch.
     #[cfg(any(test, feature = "host-mock"))]
@@ -1872,6 +1873,7 @@ fn device_create_with_backend(backend: XnuAdrenoBackend<ActiveTransport>) -> *mu
             clean_roots_scratch: Vec::with_capacity(32),
             scoped_imports_scratch: Vec::with_capacity(64),
             scoped_idx_scratch: metal_plan::FxHashMap::default(),
+            seed_idx_scratch: metal_plan::FxHashMap::default(),
             lease_ancestors_scratch: Vec::with_capacity(128),
             #[cfg(any(test, feature = "host-mock"))]
             last_frozen_batch_bytes: Vec::new(),
@@ -12467,20 +12469,29 @@ fn batch_commit_impl(
         // Helper: build non-zero `P0-B1` `cpu_tag` strictly from commit-time `IOSurfaceGetSeed()`
         // combined with per-root-BO in-process CPU write generation. Any non-IOSurface import
         // (absent from `import_seeds`) or conflicting duplicate seed conservatively gets `0`.
-        let compute_cpu_tag = |root_id: u64, root_gens: &metal_plan::FxHashMap<u64, u32>| -> u64 {
-            if import_seeds.is_empty() {
-                return 0;
-            }
-            let mut matched_seed: Option<u32> = None;
+        // Keep small batches allocation-free. Index large seed sets once, retaining
+        // the conservative zero tag for a root with conflicting snapshots.
+        let mut seed_idx = core::mem::take(&mut g.seed_idx_scratch);
+        seed_idx.clear();
+        if import_seeds.len() > 12 {
             for entry in import_seeds {
-                if entry.token_id == root_id {
-                    match matched_seed {
-                        None => matched_seed = Some(entry.seed),
-                        Some(prev) if prev == entry.seed => {}
-                        Some(_) => return 0,
+                let v = seed_idx.entry(entry.token_id).or_insert(Some(entry.seed));
+                if *v != Some(entry.seed) { *v = None; }
+            }
+        }
+        let compute_cpu_tag = |root_id: u64, root_gens: &metal_plan::FxHashMap<u64, u32>| -> u64 {
+            let matched_seed = if !seed_idx.is_empty() {
+                seed_idx.get(&root_id).copied().flatten()
+            } else {
+                let mut matched = None;
+                for entry in import_seeds {
+                    if entry.token_id == root_id {
+                        if matched.is_some() && matched != Some(entry.seed) { return 0; }
+                        matched = Some(entry.seed);
                     }
                 }
-            }
+                matched
+            };
             let Some(seed) = matched_seed else {
                 return 0;
             };
@@ -12494,6 +12505,8 @@ fn batch_commit_impl(
         // skipping non-imported GPU-owned BOs via `backend.is_imported_id()` cuts 1,500+
         // HashMap probes per submit down to 0..3 entries!
         let mut scoped_imports = core::mem::take(&mut g.scoped_imports_scratch);
+        let mut scoped_idx = core::mem::take(&mut g.scoped_idx_scratch);
+        scoped_idx.clear();
         scoped_imports.clear();
         if g.backend.has_imported_bos() && prepared_submit.leases().may_have_imported() {
             for (tok, access) in prepared_submit.leases().iter() {
@@ -12507,10 +12520,19 @@ fn batch_commit_impl(
                     continue;
                 }
                 let is_write = (access & metal_plan::ACCESS_WRITE) != 0;
-                if let Some(existing) = scoped_imports.iter_mut().find(|e| e.token.id == root_tok.id)
-                {
-                    existing.is_write |= is_write;
+                // Multiple texture views can share one root. Preserve first-use order.
+                if scoped_imports.len() == 12 && scoped_idx.is_empty() {
+                    scoped_idx.extend(scoped_imports.iter().enumerate().map(|(i, e)| (e.token.id, i)));
+                }
+                let found = if scoped_idx.is_empty() {
+                    scoped_imports.iter().position(|e| e.token.id == root_tok.id)
                 } else {
+                    scoped_idx.get(&root_tok.id).copied()
+                };
+                if let Some(idx) = found {
+                    scoped_imports[idx].is_write |= is_write;
+                } else {
+                    if !scoped_idx.is_empty() { scoped_idx.insert(root_tok.id, scoped_imports.len()); }
                     let cpu_tag = compute_cpu_tag(root_tok.id, &g.root_cpu_write_gen);
                     scoped_imports.push(ScopedImportAccess {
                         token: root_tok,
@@ -12520,6 +12542,9 @@ fn batch_commit_impl(
                 }
             }
         }
+
+        if scoped_idx.capacity() <= 4096 { g.scoped_idx_scratch = scoped_idx; }
+        if seed_idx.capacity() <= 4096 { g.seed_idx_scratch = seed_idx; }
 
         #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
         if seg_res.segment_count == 0

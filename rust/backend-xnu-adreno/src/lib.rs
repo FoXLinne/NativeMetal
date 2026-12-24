@@ -935,6 +935,30 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
         self.manifest_submit_supported && (self.params.flags & params_flags::SUBMIT_MANIFEST) != 0
     }
 
+    // Shared by synchronous and unlocked submissions. Collapse aliases by
+    // kernel handle without repeatedly scanning the entire image set.
+    fn merge_import(
+        out: &mut Vec<(u64, u32, bool, u64)>,
+        index: &mut metal_plan::FxHashMap<u64, usize>,
+        handle: u64, pages: u32, is_write: bool, cpu_tag: u64,
+    ) {
+        if out.len() == 12 && index.is_empty() {
+            index.extend(out.iter().enumerate().map(|(i, e)| (e.0, i)));
+        }
+        let found = if index.is_empty() {
+            out.iter().position(|e| e.0 == handle)
+        } else {
+            index.get(&handle).copied()
+        };
+        if let Some(i) = found {
+            out[i].2 |= is_write;
+            if out[i].3 != cpu_tag { out[i].3 = 0; }
+        } else {
+            if !index.is_empty() { index.insert(handle, out.len()); }
+            out.push((handle, pages, is_write, cpu_tag));
+        }
+    }
+
     /// Whether manifest submissions go out as Method 21 (`SubmitManifestFlex`, up to 160 accesses).
     pub fn manifest_flex_active(&self) -> bool {
         self.manifest_flex_supported
@@ -3040,6 +3064,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
         // GPU writes. Keeping them out prevents WS from overflowing the 40-slot manifest!
         let use_manifest = self.manifest_submit_active() && scoped_imports.is_some();
         let mut resolved_imports: Vec<(u64, u32, bool, u64)> = Vec::new();
+        let mut handle_idx = metal_plan::FxHashMap::default();
         let mut imports_all_valid = true;
         if let Some(leases) = scoped_imports {
             if use_manifest || self.scoped_submit_supported {
@@ -3067,22 +3092,8 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
                                 break;
                             }
                             let pages = pages_u64 as u32;
-                            if let Some(existing) =
-                                resolved_imports.iter_mut().find(|e| e.0 == bo.handle)
-                            {
-                                existing.2 |= entry.is_write;
-                                // Match NativeAdrenoVm.cpp:705: conflicting tags collapse to 0 (always clean).
-                                if existing.3 != entry.cpu_tag {
-                                    existing.3 = 0;
-                                }
-                            } else {
-                                resolved_imports.push((
-                                    bo.handle,
-                                    pages,
-                                    entry.is_write,
-                                    entry.cpu_tag,
-                                ));
-                            }
+                            Self::merge_import(&mut resolved_imports, &mut handle_idx,
+                                bo.handle, pages, entry.is_write, entry.cpu_tag);
                         }
                     } else {
                         imports_all_valid = false;
@@ -3721,6 +3732,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
         let manifest_flex_active = self.manifest_flex_active();
         let kernel_has_seed = (self.params.flags & params_flags::SUBMIT_MANIFEST_SEED) != 0;
         let mut resolved_imports: Vec<(u64, u32, bool, u64)> = Vec::new();
+        let mut handle_idx = metal_plan::FxHashMap::default();
         let mut imports_all_valid = true;
         if use_manifest || self.scoped_submit_supported {
             for entry in scoped_imports {
@@ -3730,6 +3742,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
                         break;
                     }
                     let needs_manifest = bo.is_imported
+                        && !(bo.is_uncached_import && !entry.is_write)
                         && (bo.descriptor.visibility.coherency_mode
                             != CoherencyMode::OwnedCoherent as u32
                             || (bo.descriptor.visibility.gpu_access_mask & map_perm::WRITE) != 0
@@ -3743,21 +3756,8 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
                             break;
                         }
                         let pages = pages_u64 as u32;
-                        if let Some(existing) =
-                            resolved_imports.iter_mut().find(|e| e.0 == bo.handle)
-                        {
-                            existing.2 |= entry.is_write;
-                            if existing.3 != entry.cpu_tag {
-                                existing.3 = 0;
-                            }
-                        } else {
-                            resolved_imports.push((
-                                bo.handle,
-                                pages,
-                                entry.is_write,
-                                entry.cpu_tag,
-                            ));
-                        }
+                        Self::merge_import(&mut resolved_imports, &mut handle_idx,
+                            bo.handle, pages, entry.is_write, entry.cpu_tag);
                     }
                 } else {
                     imports_all_valid = false;

@@ -91,7 +91,7 @@ enum NmAirReflectionFlags {
     NM_AIR_REFL_FS_NO_SIDE_EFFECTS = 1u << 23, /* FS has no memory/UAV writes (!writes_memory) */
     NM_AIR_REFL_FS_EMPTY           = 1u << 24, /* FS is empty (no outputs/prefetch/side/DS effects) */
     NM_AIR_REFL_CS_WRITES_3D_IMAGE = 1u << 25, /* CS writes 3D/array image (Mesa 38c71656 Z-first opt) */
-    NM_AIR_REFL_USES_SIMDGROUP_MATRIX = 1u << 26, /* Uses simdgroup_matrix_8x8 / async_copy (virtual 32-lane simdgroup) */
+    NM_AIR_REFL_USES_SIMDGROUP_MATRIX = 1u << 26, /* Compute kernel sees virtual 32-lane simdgroups (any subgroup op) */
     NM_AIR_REFL_CS_WGS_IDIV        = 1u << 27, /* Compute divides by workgroup_size */
     NM_AIR_REFL_CS_WGS_LOOP        = 1u << 28, /* Compute loop step/bound depends on workgroup_size */
     NM_AIR_REFL_TEXTURE_PRESENCE   = 1u << 29, /* Reads the per-stage directly bound texture mask */
@@ -445,10 +445,11 @@ typedef struct NmAirReflection {
     uint32_t            vs_clip_dist1_regid;         /* VARYING_SLOT_CLIP_DIST1 output regid (0xFC if unused) */
     uint32_t            vs_clip_mask;                /* 8-bit clip distance write mask (bits 0..7) */
 
-    /* Reflected constant-offset 32-bit UBO scalar slots used as integer divisors (CS only). */
+    /* Reflected constant-offset 32-bit UBO scalar slots used as integer divisors or small loop bounds (CS only). */
     uint32_t            idiv_ubo_count;
     uint32_t            idiv_ubo_slots[NM_AIR_MAX_UBO_DIV_SPECS];
     uint32_t            idiv_ubo_offsets[NM_AIR_MAX_UBO_DIV_SPECS];
+    uint32_t            idiv_ubo_loop_mask; /* Bit i set => slot i is loop-bound-only (runtime cap <= 512) */
 } NmAirReflection;
 
 typedef struct NmAirCompiledShader {
