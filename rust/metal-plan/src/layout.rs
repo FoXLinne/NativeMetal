@@ -1736,6 +1736,7 @@ pub fn validate_present_drawable_target(desc: &NmResourceDescriptor) -> Result<(
         || desc.pixel_format == PixelFormat::Rgba8UnormSrgb as u16
         || desc.pixel_format == PixelFormat::Rgb10A2Unorm as u16
         || desc.pixel_format == PixelFormat::Bgr10A2Unorm as u16
+        || desc.pixel_format == PixelFormat::Rgba16Unorm as u16
         || desc.pixel_format == PixelFormat::Rgba16Float as u16;
     if !valid_fmt {
         return Err("unsupported present drawable pixel format");

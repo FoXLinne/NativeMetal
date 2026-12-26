@@ -53,6 +53,18 @@ NirBuildOutput lower_air_to_nir(struct ir3_compiler *compiler,
                                 const AirModule &mod,
                                 const AirEntryPointMeta &entry,
                                 const LoweringOptions &opts);
+
+LoweringResult compile_ycbcr_csc_cs(void *mesa_ir3_compiler,
+                                    uint32_t chip_id,
+                                    uint32_t matrix,
+                                    bool full_range,
+                                    bool is_p010,
+                                    bool separate_planes = false);
+
+LoweringResult compile_xr10_csc_cs(void *mesa_ir3_compiler,
+                                   uint32_t chip_id,
+                                   bool is_64bit,
+                                   bool apply_srgb_decode);
 #endif
 
 } // namespace nm::air
