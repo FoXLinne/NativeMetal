@@ -12266,13 +12266,9 @@ bool promote_fp16_subnormal_chains(nir_shader *nir) {
     return any_progress;
 }
 
-// Metal 3.0 32-bit float atomics (`atomic_float`: fadd / fmin / fmax) CAS loop lowering.
-// Adreno A6xx/A7xx/A8xx ir3_a6xx.c:emit_atomic() only implements integer atomics natively.
-// Lower 32-bit nir_atomic_op_{fadd,fmin,fmax} across SSBO, global, shared, and image atomics
-// into bitwise cmpxchg CAS loops before ir3_finalize_nir so all Adreno chips support Metal 3.0
-// atomic_float while preserving exact IEEE 754 / Metal 3.0 NaN and signed-zero semantics.
-// Non-32-bit float atomics (e.g. f16/f64) remain unlowered and fail closed at the R5 guard.
-bool lower_float_atomics_to_cas(nir_shader *nir) {
+// Mesa lowers SSBO, global, shared and bindless atomics in the frontend.
+// Ordinary image atomics need the A725 image compare-exchange path.
+bool lower_image_float_atomics_to_cas(nir_shader *nir) {
     bool any_changed = false;
     nir_foreach_function_impl (impl, nir) {
         std::vector<nir_intrinsic_instr *> work;
@@ -12280,16 +12276,7 @@ bool lower_float_atomics_to_cas(nir_shader *nir) {
             nir_foreach_instr (instr, block) {
                 if (instr->type != nir_instr_type_intrinsic) continue;
                 nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
-                switch (intr->intrinsic) {
-                    case nir_intrinsic_ssbo_atomic:
-                    case nir_intrinsic_global_atomic:
-                    case nir_intrinsic_shared_atomic:
-                    case nir_intrinsic_image_atomic:
-                    case nir_intrinsic_bindless_image_atomic:
-                        break;
-                    default:
-                        continue;
-                }
+                if (intr->intrinsic != nir_intrinsic_image_atomic) continue;
                 if (intr->def.bit_size != 32u || intr->def.num_components != 1u) continue;
                 const nir_atomic_op aop = nir_intrinsic_atomic_op(intr);
                 if (aop == nir_atomic_op_fadd || aop == nir_atomic_op_fmin ||
@@ -12308,39 +12295,6 @@ bool lower_float_atomics_to_cas(nir_shader *nir) {
             nir_def *init_u32 = nullptr;
 
             switch (intr->intrinsic) {
-                case nir_intrinsic_ssbo_atomic: {
-                    nir_def *buf = intr->src[0].ssa;
-                    nir_def *off = intr->src[1].ssa;
-                    val_u32 = intr->src[2].ssa;
-                    struct _nir_load_ssbo_indices ld_idx{};
-                    ld_idx.access = static_cast<enum gl_access_qualifier>(
-                        nir_intrinsic_access(intr) | ACCESS_COHERENT);
-                    ld_idx.align_mul = 4u;
-                    ld_idx.align_offset = 0u;
-                    init_u32 = _nir_build_load_ssbo(&b, 1, 32, buf, off, ld_idx);
-                    break;
-                }
-                case nir_intrinsic_global_atomic: {
-                    nir_def *addr = intr->src[0].ssa;
-                    val_u32 = intr->src[1].ssa;
-                    struct _nir_load_global_indices gld_idx{};
-                    gld_idx.access = static_cast<enum gl_access_qualifier>(
-                        nir_intrinsic_access(intr) | ACCESS_COHERENT);
-                    gld_idx.align_mul = 4u;
-                    gld_idx.align_offset = 0u;
-                    init_u32 = _nir_build_load_global(&b, 1, 32, addr, gld_idx);
-                    break;
-                }
-                case nir_intrinsic_shared_atomic: {
-                    nir_def *sh_off = intr->src[0].ssa;
-                    val_u32 = intr->src[1].ssa;
-                    struct _nir_load_shared_indices sld_idx{};
-                    sld_idx.base = nir_intrinsic_base(intr);
-                    sld_idx.align_mul = 4u;
-                    sld_idx.align_offset = 0u;
-                    init_u32 = _nir_build_load_shared(&b, 1, 32, sh_off, sld_idx);
-                    break;
-                }
                 case nir_intrinsic_image_atomic: {
                     nir_def *img = intr->src[0].ssa;
                     nir_def *coord = intr->src[1].ssa;
@@ -12354,21 +12308,6 @@ bool lower_float_atomics_to_cas(nir_shader *nir) {
                     ridx.atomic_op = nir_atomic_op_ior;
                     init_u32 = _nir_build_image_atomic(&b, 32, img, coord, sample,
                                                        nir_imm_int(&b, 0), ridx);
-                    break;
-                }
-                case nir_intrinsic_bindless_image_atomic: {
-                    nir_def *img = intr->src[0].ssa;
-                    nir_def *coord = intr->src[1].ssa;
-                    nir_def *sample = intr->src[2].ssa;
-                    val_u32 = intr->src[3].ssa;
-                    struct _nir_bindless_image_atomic_indices ridx{};
-                    ridx.image_dim = nir_intrinsic_image_dim(intr);
-                    ridx.image_array = nir_intrinsic_image_array(intr);
-                    ridx.format = nir_intrinsic_format(intr);
-                    ridx.access = nir_intrinsic_access(intr);
-                    ridx.atomic_op = nir_atomic_op_ior;
-                    init_u32 = _nir_build_bindless_image_atomic(&b, 32, img, coord, sample,
-                                                                nir_imm_int(&b, 0), ridx);
                     break;
                 }
                 default:
@@ -12422,29 +12361,6 @@ bool lower_float_atomics_to_cas(nir_shader *nir) {
 
                 nir_def *prev_u32 = nullptr;
                 switch (intr->intrinsic) {
-                    case nir_intrinsic_ssbo_atomic: {
-                        struct _nir_ssbo_atomic_swap_indices sw_idx{};
-                        sw_idx.access = nir_intrinsic_access(intr);
-                        sw_idx.atomic_op = nir_atomic_op_cmpxchg;
-                        prev_u32 = _nir_build_ssbo_atomic_swap(
-                            &b, 32, intr->src[0].ssa, intr->src[1].ssa, cur_u32, next_u32, sw_idx);
-                        break;
-                    }
-                    case nir_intrinsic_global_atomic: {
-                        struct _nir_global_atomic_swap_indices gsw_idx{};
-                        gsw_idx.atomic_op = nir_atomic_op_cmpxchg;
-                        prev_u32 = _nir_build_global_atomic_swap(
-                            &b, 32, intr->src[0].ssa, cur_u32, next_u32, gsw_idx);
-                        break;
-                    }
-                    case nir_intrinsic_shared_atomic: {
-                        struct _nir_shared_atomic_swap_indices ssw_idx{};
-                        ssw_idx.base = nir_intrinsic_base(intr);
-                        ssw_idx.atomic_op = nir_atomic_op_cmpxchg;
-                        prev_u32 = _nir_build_shared_atomic_swap(
-                            &b, 32, intr->src[0].ssa, cur_u32, next_u32, ssw_idx);
-                        break;
-                    }
                     case nir_intrinsic_image_atomic: {
                         struct _nir_image_atomic_swap_indices sw_idx{};
                         sw_idx.image_dim = nir_intrinsic_image_dim(intr);
@@ -12453,18 +12369,6 @@ bool lower_float_atomics_to_cas(nir_shader *nir) {
                         sw_idx.access = nir_intrinsic_access(intr);
                         sw_idx.atomic_op = nir_atomic_op_cmpxchg;
                         prev_u32 = _nir_build_image_atomic_swap(
-                            &b, 32, intr->src[0].ssa, intr->src[1].ssa, intr->src[2].ssa,
-                            cur_u32, next_u32, sw_idx);
-                        break;
-                    }
-                    case nir_intrinsic_bindless_image_atomic: {
-                        struct _nir_bindless_image_atomic_swap_indices sw_idx{};
-                        sw_idx.image_dim = nir_intrinsic_image_dim(intr);
-                        sw_idx.image_array = nir_intrinsic_image_array(intr);
-                        sw_idx.format = nir_intrinsic_format(intr);
-                        sw_idx.access = nir_intrinsic_access(intr);
-                        sw_idx.atomic_op = nir_atomic_op_cmpxchg;
-                        prev_u32 = _nir_build_bindless_image_atomic_swap(
                             &b, 32, intr->src[0].ssa, intr->src[1].ssa, intr->src[2].ssa,
                             cur_u32, next_u32, sw_idx);
                         break;
@@ -12545,6 +12449,33 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
         res.status = NM_AIR_ERR_IR3_COMPILE_FAILED;
         res.error_detail = std::move(budget_err);
         return res;
+    }
+    // Lower floating-point atomics (fadd/fmin/fmax on SSBO/global/shared/bindless image) via
+    // Mesa's standard IEEE-754 CAS loop (`nir_lower_atomics`), since Adreno A6xx/A7xx IR3 only
+    // provides native integer atomics + cmpxchg.
+    {
+        auto adreno_supports_atomic = [](const nir_instr *instr, const void *) -> bool {
+            if (instr->type != nir_instr_type_intrinsic) return true;
+            const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            switch (intr->intrinsic) {
+                case nir_intrinsic_ssbo_atomic:
+                case nir_intrinsic_global_atomic:
+                case nir_intrinsic_shared_atomic:
+                case nir_intrinsic_bindless_image_atomic: {
+                    if (intr->def.bit_size != 32u) return true;
+                    const nir_atomic_op aop = nir_intrinsic_atomic_op(intr);
+                    return aop != nir_atomic_op_fadd &&
+                           aop != nir_atomic_op_fmin &&
+                           aop != nir_atomic_op_fmax;
+                }
+                default:
+                    return true;
+            }
+        };
+        if (nir_lower_atomics(nir, adreno_supports_atomic)) {
+            nir_opt_copy_prop(nir);
+            nir_opt_dce(nir);
+        }
     }
     narrow_readonly_buffer_bindings(nir, res.meta);
     promote_const_offset_ro_ssbo_to_ubo(nir, res.meta, opts.global_addr_buffer_mask);
@@ -12649,7 +12580,7 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
             nir_opt_dce(s);
         }
         opt_sink_loop_sfu_into_if(s);
-        lower_float_atomics_to_cas(s);
+        lower_image_float_atomics_to_cas(s);
         lower_ssbo_sub16_and_unaligned(s);
         mark_nonuniform_bindless_accesses(s);
         if (!legacy_v34_mode() && compiler->gen < 8u) {
