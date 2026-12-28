@@ -4584,6 +4584,79 @@ private:
         return make_zero_val(c.type_id);
     }
 
+    PointerRef inline_sampler(uint64_t raw0, uint64_t raw1, const char *name, uint32_t pointee) {
+        const std::pair<uint64_t, uint64_t> raw_key{raw0, raw1};
+        uint32_t slot = 0;
+        uint32_t stage_idx = 0;
+        if (auto rkit = inline_sampler_slot_by_raw_.find(raw_key); rkit != inline_sampler_slot_by_raw_.end()) {
+            slot = rkit->second;
+        } else {
+            stage_idx = static_cast<uint32_t>(meta_.inline_samplers.size());
+            if (stage_idx >= 16u) {
+                fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC,
+                     "shader exceeds 16 distinct inline constexpr sampler slots (176..191)");
+                return PointerRef{};
+            }
+            slot = 176u + stage_idx;
+            if (compact_slots_enabled_) {
+                const uint32_t cs = alloc_compact_cat5_slot(2);
+                if (cs != UINT32_MAX) slot = cs;
+            }
+            mark_compact_slot_used(slot);
+            inline_sampler_slot_by_raw_[raw_key] = slot;
+
+            NmAirInlineSamplerInfo si{};
+            si.desc_slot = slot;
+            si.desc_set = stage_desc_set();
+            si.address_s = static_cast<uint32_t>(raw0 & 0x7u);
+            si.address_t = static_cast<uint32_t>((raw0 >> 3) & 0x7u);
+            si.address_r = static_cast<uint32_t>((raw0 >> 6) & 0x7u);
+            si.mag_filter = static_cast<uint32_t>((raw0 >> 9) & 0x3u);
+            si.min_filter = static_cast<uint32_t>((raw0 >> 11) & 0x3u);
+            si.mip_filter = static_cast<uint32_t>((raw0 >> 13) & 0x3u);
+            si.unnormalized_coords = static_cast<uint32_t>((raw0 >> 15) & 0x1u);
+            si.compare_func = static_cast<uint32_t>((raw0 >> 16) & 0xFu);
+            si.max_anisotropy = static_cast<uint32_t>(((raw0 >> 20) & 0xFu) + 1u);
+            si.lod_min = fp16_bits_to_float32(static_cast<uint16_t>((raw0 >> 24) & 0xFFFFu));
+            si.lod_max = fp16_bits_to_float32(static_cast<uint16_t>((raw0 >> 40) & 0xFFFFu));
+            si.border_color = static_cast<uint32_t>((raw0 >> 56) & 0x3u);
+            si.raw_state[0] = raw0;
+            si.raw_state[1] = raw1;
+            std::snprintf(si.global_name, sizeof(si.global_name), "%s", name);
+            meta_.inline_samplers.push_back(si);
+
+            AirArgMeta fake_arg{};
+            fake_arg.location_index = stage_idx;
+            fake_arg.address_space = 2;
+            fake_arg.arg_name = name;
+            record_binding(NM_AIR_BIND_INLINE_SAMPLER, fake_arg, slot);
+        }
+
+        PointerRef pr;
+        pr.kind = PtrKind::InlineSampler;
+        pr.metal_index = stage_idx;
+        pr.desc_slot = slot;
+        pr.pointee_tid = pointee;
+        pr.byte_offset = nir_imm_int(&b_, 0);
+        return pr;
+    }
+
+    // Older AIR encodes a constexpr sampler as a tagged i64 inttoptr in
+    // address space 2. Interpret it only in the sampler operand of a texture
+    // intrinsic. Ordinary constant pointer offsets retain their null handling.
+    void resolve_immediate_sampler(const AirFunction &fn, uint32_t id, AirVal &arg) {
+        const AirConstant *cast = cur_mod_->lookup_constant(&fn, id);
+        if (!cast || cast->kind != ValueKind::ConstExprCast || cast->opcode != 10u ||
+            cast->elems.size() != 1 || cast->type_id >= cur_mod_->types.size()) return;
+        const auto &type = cur_mod_->types[cast->type_id];
+        if (type.kind != TypeKind::Pointer || type.addr_space != 2) return;
+        const AirConstant *bits = cur_mod_->lookup_constant(&fn, cast->elems[0]);
+        if (!bits || bits->kind != ValueKind::ConstInt || bits->type_id >= cur_mod_->types.size() ||
+            cur_mod_->types[bits->type_id].bit_width != 64 || !(bits->int_val >> 63)) return;
+        arg.ptr = inline_sampler(bits->int_val & ~(1ull << 63), 0, "__air_sampler_immediate", type.elem_type);
+        arg.is_ptr = true;
+    }
+
     PointerRef materialize_global_ptr(uint32_t val_id, const AirGlobalVar &gv) {
         auto fc_it = cur_mod_->global_to_fc_index.find(val_id);
         if (fc_it != cur_mod_->global_to_fc_index.end()) {
@@ -4618,60 +4691,7 @@ private:
                     raw1 = static_cast<uint64_t>(words[2]) | (static_cast<uint64_t>(words[3]) << 32);
                 }
             }
-            const std::pair<uint64_t, uint64_t> raw_key{raw0, raw1};
-            uint32_t slot = 0;
-            uint32_t stage_idx = 0;
-            if (auto rkit = inline_sampler_slot_by_raw_.find(raw_key); rkit != inline_sampler_slot_by_raw_.end()) {
-                slot = rkit->second;
-            } else {
-                stage_idx = static_cast<uint32_t>(meta_.inline_samplers.size());
-                if (stage_idx >= 16u) {
-                    fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC,
-                         "shader exceeds 16 distinct inline constexpr sampler slots (176..191)");
-                    return PointerRef{};
-                }
-                slot = 176u + stage_idx;
-                if (compact_slots_enabled_) {
-                    const uint32_t cs = alloc_compact_cat5_slot(2);
-                    if (cs != UINT32_MAX) slot = cs;
-                }
-                mark_compact_slot_used(slot);
-                inline_sampler_slot_by_raw_[raw_key] = slot;
-
-                NmAirInlineSamplerInfo si{};
-                si.desc_slot = slot;
-                si.desc_set = stage_desc_set();
-                si.address_s = static_cast<uint32_t>(raw0 & 0x7u);
-                si.address_t = static_cast<uint32_t>((raw0 >> 3) & 0x7u);
-                si.address_r = static_cast<uint32_t>((raw0 >> 6) & 0x7u);
-                si.mag_filter = static_cast<uint32_t>((raw0 >> 9) & 0x3u);
-                si.min_filter = static_cast<uint32_t>((raw0 >> 11) & 0x3u);
-                si.mip_filter = static_cast<uint32_t>((raw0 >> 13) & 0x3u);
-                si.unnormalized_coords = static_cast<uint32_t>((raw0 >> 15) & 0x1u);
-                si.compare_func = static_cast<uint32_t>((raw0 >> 16) & 0xFu);
-                si.max_anisotropy = static_cast<uint32_t>(((raw0 >> 20) & 0xFu) + 1u);
-                si.lod_min = fp16_bits_to_float32(static_cast<uint16_t>((raw0 >> 24) & 0xFFFFu));
-                si.lod_max = fp16_bits_to_float32(static_cast<uint16_t>((raw0 >> 40) & 0xFFFFu));
-                si.border_color = static_cast<uint32_t>((raw0 >> 56) & 0x3u);
-                si.raw_state[0] = raw0;
-                si.raw_state[1] = raw1;
-                std::snprintf(si.global_name, sizeof(si.global_name), "%s", gv.name.c_str());
-                meta_.inline_samplers.push_back(si);
-
-                AirArgMeta fake_arg{};
-                fake_arg.location_index = stage_idx;
-                fake_arg.address_space = 2;
-                fake_arg.arg_name = gv.name;
-                record_binding(NM_AIR_BIND_INLINE_SAMPLER, fake_arg, slot);
-            }
-
-            PointerRef pr;
-            pr.kind = PtrKind::InlineSampler;
-            pr.metal_index = stage_idx;
-            pr.desc_slot = slot;
-            pr.pointee_tid = gv.value_type_id;
-            pr.byte_offset = nir_imm_int(&b_, 0);
-
+            PointerRef pr = inline_sampler(raw0, raw1, gv.name.c_str(), gv.value_type_id);
             const_global_ptrs_[gkey] = pr;
             return pr;
         }
@@ -11210,6 +11230,12 @@ private:
                         return true;
                     }
                     if (starts_with(callee->name, "air.") || starts_with(callee->name, "llvm.")) {
+                        if (cargs.size() >= 2 && (starts_with(callee->name, "air.sample_texture_") ||
+                            starts_with(callee->name, "air.sample_depth_") ||
+                            starts_with(callee->name, "air.sample_compare_") ||
+                            starts_with(callee->name, "air.gather_"))) {
+                            resolve_immediate_sampler(fn, inst.operands[1], cargs[1]);
+                        }
                         if (!lower_intrinsic_call(callee->name, inst, cargs, res)) return false;
                         if (inst.value_id != 0) vals[inst.value_id] = std::move(res);
                         return true;
