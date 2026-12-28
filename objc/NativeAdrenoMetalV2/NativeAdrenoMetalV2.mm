@@ -45359,6 +45359,20 @@ static inline Class nm_v2_device_superclass(void) {
         }
 #endif
         case MTLGPUFamilyApple4: {
+#if TARGET_OS_IOS
+            // WebKit gates ANGLE ES3 and WebGPU on Apple4. Keep compositor policy separate.
+            const char *program = getprogname();
+            if (program && strcmp(program, "com.apple.WebKit.GPU") == 0 &&
+                nm_v2_state_chip_id(nm_v2_state(self)) == NM_ADRENO725_CHIP_ID) {
+                return YES;
+            }
+#endif
+            // On A725 the Apple4 backdrop path leaves rectangular bands behind
+            // lock-screen text. Use QuartzCore's multipass blur on this compositor.
+            if (nm_v2_is_window_server_proc() &&
+                nm_v2_state_chip_id(nm_v2_state(self)) == NM_ADRENO725_CHIP_ID) {
+                return NO;
+            }
             // In WindowServer, QuartzCore checks `supportsFamily:Apple4` (MetalContext+3821 bit 3)
             // at 4 sites: `create_variable_blur_mip_surface`, `capture_backdrop`,
             // `create_blur_surface_internal`, and `add_path_buffer_texture`. With Apple4=NO it falls
