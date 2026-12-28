@@ -8366,7 +8366,7 @@ private:
                     return nir_bcsel(&b_, tp.sel_cond, self(self, *tp.sel_true), self(self, *tp.sel_false));
                 }
                 if (opts_.bindless && tp.kind == PtrKind::Texture && !tp.is_null_tex &&
-                    !tp.is_promoted_tp_argbuf && tp.metal_index < 128u) {
+                    tp.metal_index < 128u && tp.desc_slot == 32u + tp.metal_index) {
                     meta_.uses_texture_presence = true;
                     const uint32_t word_offset = (tp.metal_index / 32u) * sizeof(uint32_t);
                     const uint32_t bit = 1u << (tp.metal_index % 32u);

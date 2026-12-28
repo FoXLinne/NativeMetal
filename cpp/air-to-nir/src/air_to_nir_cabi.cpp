@@ -621,7 +621,7 @@ const char *nm_air_compiler_revision(void) {
         // (e.g. descriptor_size, conv diameter, depthwise/pooling kernel_width & kernel_height).
         // v129: compute LICM for dominating read-only buffer loads + split heavy shared vec4 loads.
         // v130: promote uniform dynamic-offset read-only compute SSBOs to UBO (ldc.u).
-        std::string tag = "air-to-nir-v137-tp248-a725-tpcap" + std::to_string(fstpcap) +
+        std::string tag = "air-to-nir-v142-tp248-a725-tpcap" + std::to_string(fstpcap) +
                           "-w128r" + std::to_string(w128_cap) + "mw" + std::to_string(w128_minw) +
                           "w4i" + std::to_string(w128_w4i);
         if (force_fine_deriv) tag += "-finederiv";
