@@ -2902,6 +2902,11 @@ static void nm_v2_sample_maybe_start(void) {
 }
 
 static void nm_v2_cpuprof_on_commit(void) {
+#if TARGET_OS_IPHONE
+    // backboardd's sandbox kills the process with SIGKILL on thread_selfusage (syscall 482),
+    // which CLOCK_THREAD_CPUTIME_ID invokes.
+    return;
+#endif
     if (!nm_v2_is_window_server_proc()) return;
     if (!gNmCpuProf.active.load(std::memory_order_relaxed)) {
         const uint64_t n = gNmCpuProf.pollCounter.fetch_add(1u, std::memory_order_relaxed);
@@ -3932,7 +3937,7 @@ static void nm_v2_rotate_writeback_plane(uint8_t *dstPhys, size_t physBpr, size_
 }
 @end
 
-static inline uint8_t nm_v2_ycbcr_matrix_from_iosurface(IOSurfaceRef surf) {
+[[maybe_unused]] static inline uint8_t nm_v2_ycbcr_matrix_from_iosurface(IOSurfaceRef surf) {
     if (!surf) return 0u;
     CFTypeRef val = IOSurfaceCopyValue(surf, CFSTR("IOSurfaceYCbCrMatrix"));
     if (!val) val = IOSurfaceCopyValue(surf, CFSTR("YCbCrMatrix"));
@@ -47008,7 +47013,7 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
     const OSType surfFourCC = IOSurfaceGetPixelFormat(iosurface);
     uint16_t ycbcrFmt = NM_FMT_NONE;
     BOOL ycbcrSeparatePlanes = NO;
-    BOOL ycbcrFullRange = NO;
+    [[maybe_unused]] BOOL ycbcrFullRange = NO;
     uint32_t ycbcrSubsampling = 0u;
     if (planeCount == 2 && plane == 0) {
         if (surfFourCC == 0x34323076u /* '420v' */) {

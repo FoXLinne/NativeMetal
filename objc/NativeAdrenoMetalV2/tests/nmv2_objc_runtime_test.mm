@@ -3863,10 +3863,10 @@ static void test_chip_aware_single_sample_and_air_flags(id<MTLDevice> dev) {
     assert(nm_v2_host_test_air_compile_flags(dev, YES, 2u) == kA740FsDefault);
     assert(nm_v2_host_test_air_compile_flags(dev, YES, 4u) == kA740FsDefault);
 
-    // Marble (A725) disables single-sample collapse (supports MSAA like A750) and tiles private mip chains, including heap textures.
+    // Marble (A725) shares the A740 single-sample default and tiles private and shared RGBA mip chains.
     (void)nm_v2_host_test_set_chip_id(dev, NM_AIR_CHIP_ADRENO_725);
-    assert(nm_v2_host_test_air_compile_flags(dev, NO, 1u) == kA750VsDefault);
-    assert(nm_v2_host_test_air_compile_flags(dev, YES, 4u) == (kA750FsDefault | NM_AIR_FLAG_RASTER_SAMPLES_4));
+    assert(nm_v2_host_test_air_compile_flags(dev, NO, 1u) == kA740VsDefault);
+    assert(nm_v2_host_test_air_compile_flags(dev, YES, 4u) == kA740FsDefault);
     MTLTextureDescriptor *mipDesc = [MTLTextureDescriptor
         texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:128 height:128 mipmapped:YES];
     mipDesc.usage = MTLTextureUsageShaderRead;
