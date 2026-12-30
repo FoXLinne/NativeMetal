@@ -7835,7 +7835,15 @@ static inline uint64_t nm_v2_air_compiler_idle_teardown_ns(void) {
                     nm_v2_iosurface_coherency_cacheable(r->_res.coherency_mode) &&
                     r->_cacheEpoch == _ioSurfaceCacheEpoch;
                 if (idleGeomMatches && !surfaceNonVolatileKnown) {
-                    needPurgeQueryForIdle = YES;
+                    if (nowNs >= r->_idleSinceNs &&
+                        (nowNs - r->_idleSinceNs) < 500000000ULL &&
+                        IOSurfaceGetUseCount(iosurface) > 0) {
+                        surfaceNonVolatile = YES;
+                        surfaceNonVolatileKnown = YES;
+                        if (!idleHit) idleHit = r;
+                    } else {
+                        needPurgeQueryForIdle = YES;
+                    }
                 } else if (idleGeomMatches && surfaceNonVolatile && !idleHit) {
                     idleHit = r;
                 } else {
@@ -8432,10 +8440,13 @@ nmv2_ios_root_unlocked:
             if (ownerSurf) CFRetain(ownerSurf);
             if (checkSurf) CFRetain(checkSurf);
             [_ioSurfaceRootCond unlock];
+            const uint32_t ownerUseCount = ownerSurf ? IOSurfaceGetUseCount(ownerSurf) : 0u;
             hasExtOwner = (ownerSurf != nullptr) &&
-                (CFGetRetainCount(ownerSurf) > (1 + localOwnerRetains) || IOSurfaceGetUseCount(ownerSurf) > 0);
-            surfaceNonVolatile = ((hasExtOwner || allowUnownedGrace) && checkSurf)
-                ? nm_v2_iosurface_is_non_volatile(checkSurf) : NO;
+                (CFGetRetainCount(ownerSurf) > (1 + localOwnerRetains) || ownerUseCount > 0u);
+            surfaceNonVolatile = (ownerUseCount > 0u && checkSurf == ownerSurf)
+                ? YES
+                : (((hasExtOwner || allowUnownedGrace) && checkSurf)
+                       ? nm_v2_iosurface_is_non_volatile(checkSurf) : NO);
             if (checkSurf) CFRelease(checkSurf);
             if (ownerSurf) CFRelease(ownerSurf);
             [_ioSurfaceRootCond lock];
@@ -14582,13 +14593,10 @@ static inline BOOL nm_v2_is_ws_linear_iosurface_write(__unsafe_unretained NMV2Te
     if (base->_layout == NM_LAYOUT_UBWC_4) return NO;
     const OSType fourcc = IOSurfaceGetPixelFormat(base->_iosurface);
     if (fourcc == 0x26424741u /* '&BGA' */ || fourcc == 0x26773461u /* '&w4a' */) return NO;
-    // Active compositor surfaces retained by SkyLight/CoreAnimation (e.g. menu bar 3000x90 and
-    // fullscreen window transition snapshots) have IOSurfaceIsInUse == true and are consumed on
-    // the GPU ring; one-shot IPC captures (screencapture -x / -R / CGDisplayCreateImage) have
-    // IOSurfaceIsInUse == false and retain full synchronous fence wait. Always keep replayd synced.
-#if !TARGET_OS_IPHONE
+    // Active compositor surfaces retained by CoreAnimation have IOSurfaceIsInUse == true and are
+    // consumed on the GPU ring; one-shot IPC captures have IOSurfaceIsInUse == false and retain
+    // full synchronous fence wait. Always keep replayd synced.
     if (isWs && IOSurfaceIsInUse(base->_iosurface)) return NO;
-#endif
     if (__builtin_expect(isWs && gNmCpuProf.active.load(std::memory_order_relaxed), 0)) {
         gNmCpuProf.lastCapW.store((uint32_t)IOSurfaceGetWidth(base->_iosurface), std::memory_order_relaxed);
         gNmCpuProf.lastCapH.store((uint32_t)IOSurfaceGetHeight(base->_iosurface), std::memory_order_relaxed);

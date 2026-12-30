@@ -5859,7 +5859,7 @@ static void test_iosurface_active_ro_then_rw_shadow_fallback(id<MTLDevice> dev) 
             @autoreleasepool {
                 // Hold an Active RO compositor texture on dstSurf while present_iosurface builds
                 // both src_texture and dst_texture via CASurface::metal_texture (usage=5).
-                id<MTLTexture> compRo = [dev newTextureWithDescriptor:compRoDesc iosurface:dstSurf plane:0];
+                id<MTLTexture> __attribute__((objc_precise_lifetime)) compRo = [dev newTextureWithDescriptor:compRoDesc iosurface:dstSurf plane:0];
                 assert(compRo != nil);
 
                 id<MTLTexture> srcTex = [dev newTextureWithDescriptor:caDesc iosurface:srcSurf plane:0];
