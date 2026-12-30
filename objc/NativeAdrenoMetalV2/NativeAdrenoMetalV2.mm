@@ -1386,13 +1386,11 @@ static inline BOOL nm_v2_scheduled_present_enabled_for_device(uint32_t chipId, N
     });
     if (sScheduledPresentOverride >= 0) return (sScheduledPresentOverride != 0) ? YES : NO;
 #endif
-    // When kernel dual-ring preemption is active (NativeAdrenoStatusPreemption == 1 << 2),
-    // disable scheduled-time presentation so high-priority Ring 0 (WindowServer) can never
-    // present a Ring 1 client drawable before its Ring 1 render commands retire.
-    if (dev && (nm_v2_device_status_flags(dev) & (1u << 2)) != 0u) {
-        return NO;
-    }
-    return (chipId == NM_ADRENO750_CHIP_ID) ? YES : NO;
+        // Always wait on kernel dual-ring preemption before scheduled-time present.
+        if (dev && (nm_v2_device_status_flags(dev) & (1u << 2)) != 0u) {
+            return NO;
+        }
+        return (chipId == NM_ADRENO750_CHIP_ID) ? YES : NO;
 }
 
 // Chip/platform-aware iOS GPUFamily 1..3 feature-set policy (enum 0..10, 12..14):
@@ -3119,10 +3117,16 @@ static void nm_v2_ca_refresh_live_toggles(uint64_t nowNs) {
 static std::atomic<bool> gNmWsFinishHooked{false};
 static std::atomic<bool> gNmWsInExternalUpdate{false};
 static std::atomic<uint64_t> gNmWsExternalUpdateStartNs{0};
+static std::atomic<uint64_t> gNmWsExternalUpdateTid{0};
 static inline BOOL nm_v2_is_ws_in_external_update(void) {
-    if (pthread_main_np() == 0 ||
-        !gNmWsFinishHooked.load(std::memory_order_acquire) ||
+    if (!gNmWsFinishHooked.load(std::memory_order_acquire) ||
         !gNmWsInExternalUpdate.load(std::memory_order_acquire)) {
+        return NO;
+    }
+    uint64_t curTid = 0;
+    pthread_threadid_np(nullptr, &curTid);
+    const uint64_t updTid = gNmWsExternalUpdateTid.load(std::memory_order_relaxed);
+    if (updTid == 0ULL || curTid != updTid) {
         return NO;
     }
     const uint64_t nowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
@@ -3131,6 +3135,34 @@ static inline BOOL nm_v2_is_ws_in_external_update(void) {
 }
 static void nm_v2_ws_register_queue(id queue);
 static void nm_v2_ws_drain_pending_submits(void);
+#if TARGET_OS_IPHONE && !defined(NM_V2_HOST_TEST)
+static void nm_v2_ws_drain_from_iomfb(void);
+static uint32_t (*gNmWsFbDbgMaskFn)(void) = nullptr;
+static std::atomic<uint32_t> gNmWsDbgCommitN{0};
+#endif
+
+static std::atomic<uint32_t> gNmWsDbgFlags{0};
+static std::atomic<uint32_t> gNmWsDbgBegin{0}, gNmWsDbgFinish{0};
+static std::atomic<uint32_t> gNmWsDbgAsync{0}, gNmWsDbgInline{0}, gNmWsDbgCaw{0};
+static std::atomic<uint32_t> gNmWsDbgExtIos{0}, gNmWsDbgPres{0}, gNmWsDbgCap{0}, gNmWsDbgBlock{0};
+static inline void nm_v2_ws_dbg_tick(void) {
+#if TARGET_OS_IPHONE && !defined(NM_V2_HOST_TEST)
+    const uint32_t n = gNmWsDbgCommitN.fetch_add(1u, std::memory_order_relaxed) + 1u;
+    if ((n & 127u) != 0u) return;
+    char line[64];
+    snprintf(line, sizeof(line), "W %x b=%x f=%u a=%u i=%u w=%u e=%u c=%u s=%u",
+             gNmWsDbgFlags.load(std::memory_order_relaxed),
+             gNmWsFbDbgMaskFn ? gNmWsFbDbgMaskFn() : gNmWsDbgBegin.load(std::memory_order_relaxed),
+             gNmWsDbgFinish.load(std::memory_order_relaxed),
+             gNmWsDbgAsync.load(std::memory_order_relaxed),
+             gNmWsDbgInline.load(std::memory_order_relaxed),
+             gNmWsDbgCaw.load(std::memory_order_relaxed),
+             gNmWsDbgExtIos.load(std::memory_order_relaxed),
+             gNmWsDbgCap.load(std::memory_order_relaxed),
+             gNmWsDbgBlock.load(std::memory_order_relaxed));
+    nm_ios_report_metadata(line);
+#endif
+}
 
 __attribute__((constructor)) static void nm_v2_init_ca_pacing_from_bootargs(void) {
     if (!nm_v2_is_compositor_name(getprogname())) return;
@@ -3168,14 +3200,19 @@ __attribute__((constructor)) static void nm_v2_init_ca_pacing_from_bootargs(void
     Method begin = display ? class_getInstanceMethod(display, beginSel) : nullptr;
     const bool haveBegin = (begin && method_getNumberOfArguments(begin) == 4);
     if (haveBegin) {
+        gNmWsDbgFlags.fetch_or(1u, std::memory_order_relaxed);
         static auto beginOriginal = reinterpret_cast<uint64_t (*)(id, SEL, void *, uint64_t)>(method_getImplementation(begin));
         method_setImplementation(begin, imp_implementationWithBlock(^uint64_t(id selfObj, void *update, uint64_t software) {
             const uint64_t nowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
             const uint64_t askedNs = gNmCaLastAskNs.load(std::memory_order_relaxed);
             gNmCaUpdateBeganNs.store((askedNs && nowNs > askedNs && (nowNs - askedNs) < 3000000ULL) ? askedNs : nowNs,
                                      std::memory_order_relaxed);
+            uint64_t updTid = 0;
+            pthread_threadid_np(nullptr, &updTid);
+            gNmWsExternalUpdateTid.store(updTid, std::memory_order_relaxed);
             gNmWsExternalUpdateStartNs.store(nowNs, std::memory_order_relaxed);
             gNmWsInExternalUpdate.store(true, std::memory_order_release);
+            gNmWsDbgBegin.fetch_add(1u, std::memory_order_relaxed);
             if (__builtin_expect(gNmCpuProf.active.load(std::memory_order_relaxed), 0)) {
                 gNmCpuProf.wsFrames.fetch_add(1u, std::memory_order_relaxed);
             }
@@ -3185,6 +3222,7 @@ __attribute__((constructor)) static void nm_v2_init_ca_pacing_from_bootargs(void
     static SEL finishSel = sel_registerName("finishExternalUpdate:withFlags:debugInfo:");
     Method finishM = display ? class_getInstanceMethod(display, finishSel) : nullptr;
     if (finishM && method_getNumberOfArguments(finishM) == 5) {
+        gNmWsDbgFlags.fetch_or(2u, std::memory_order_relaxed);
         static auto finishOriginal = reinterpret_cast<BOOL (*)(id, SEL, void *, uint32_t, uint64_t)>(
             method_getImplementation(finishM));
         method_setImplementation(finishM, imp_implementationWithBlock(^BOOL(id selfObj, void *update, uint32_t flags, uint64_t debugInfo) {
@@ -3192,6 +3230,8 @@ __attribute__((constructor)) static void nm_v2_init_ca_pacing_from_bootargs(void
             const uint64_t t0 = prof ? clock_gettime_nsec_np(CLOCK_UPTIME_RAW) : 0ULL;
             nm_v2_ws_drain_pending_submits();
             gNmWsInExternalUpdate.store(false, std::memory_order_release);
+            gNmWsExternalUpdateTid.store(0ULL, std::memory_order_relaxed);
+            gNmWsDbgFinish.fetch_add(1u, std::memory_order_relaxed);
             if (prof) {
                 gNmCpuProf.wsFinishCalls.fetch_add(1u, std::memory_order_relaxed);
                 gNmCpuProf.wsFinishDrainNs.fetch_add(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0, std::memory_order_relaxed);
@@ -3201,6 +3241,28 @@ __attribute__((constructor)) static void nm_v2_init_ca_pacing_from_bootargs(void
         gNmWsFinishHooked.store(true, std::memory_order_release);
         os_log(OS_LOG_DEFAULT, "NativeAdrenoMetalV2: hooked CAWindowServerDisplay finishExternalUpdate:withFlags:debugInfo:");
     }
+    static SEL finish2Sel = sel_registerName("finishExternalUpdate:withFlags:");
+    Method finish2M = display ? class_getInstanceMethod(display, finish2Sel) : nullptr;
+    if (finish2M && method_getNumberOfArguments(finish2M) == 4) {
+        gNmWsDbgFlags.fetch_or(4u, std::memory_order_relaxed);
+        static auto finish2Original = reinterpret_cast<BOOL (*)(id, SEL, void *, uint32_t)>(
+            method_getImplementation(finish2M));
+        method_setImplementation(finish2M, imp_implementationWithBlock(^BOOL(id selfObj, void *update, uint32_t flags) {
+            nm_v2_ws_drain_pending_submits();
+            gNmWsInExternalUpdate.store(false, std::memory_order_release);
+            gNmWsExternalUpdateTid.store(0ULL, std::memory_order_relaxed);
+            gNmWsDbgFinish.fetch_add(1u, std::memory_order_relaxed);
+            return finish2Original(selfObj, finish2Sel, update, flags);
+        }));
+        gNmWsFinishHooked.store(true, std::memory_order_release);
+    }
+#if TARGET_OS_IPHONE && !defined(NM_V2_HOST_TEST)
+    if (auto reg = reinterpret_cast<void (*)(void (*)(void))>(dlsym(RTLD_DEFAULT, "marble_register_ws_submit_drain"))) {
+        reg(nm_v2_ws_drain_from_iomfb);
+        gNmWsFbDbgMaskFn = reinterpret_cast<uint32_t (*)(void)>(dlsym(RTLD_DEFAULT, "marble_ws_fb_dbg_mask"));
+        gNmWsDbgFlags.fetch_or(8u, std::memory_order_relaxed);
+    }
+#endif
 
     // 3. ca-free-wakeup=1
     //    -> CAWindowServerDisplay nextWakeupTime early-wakeup phase hook
@@ -29554,6 +29616,13 @@ static void nm_v2_ws_drain_pending_submits(void) {
     }
 }
 
+#if TARGET_OS_IPHONE && !defined(NM_V2_HOST_TEST)
+static void nm_v2_ws_drain_from_iomfb(void) {
+    gNmWsDbgFinish.fetch_add(1u, std::memory_order_relaxed);
+    nm_v2_ws_drain_pending_submits();
+}
+#endif
+
 static void nm_v2_apply_residency_allocs_to_batch(NmV2CommandBatch *batch,
                                                   NSArray<id<MTLAllocation>> *allocs) {
     if (!batch || !allocs || allocs.count == 0) return;
@@ -33220,14 +33289,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
             return (e && e[0] != '\0' && e[0] != '0') ? YES : NO;
         }();
         const BOOL isWs = nm_v2_is_window_server_proc();
-        BOOL wsInExtUpdate = NO;
-        if (isWs && pthread_main_np() != 0 &&
-            gNmWsFinishHooked.load(std::memory_order_acquire) &&
-            gNmWsInExternalUpdate.load(std::memory_order_acquire)) {
-            const uint64_t nowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-            const uint64_t startNs = gNmWsExternalUpdateStartNs.load(std::memory_order_relaxed);
-            wsInExtUpdate = (nowNs >= startNs && (nowNs - startNs) < 150000000ULL);
-        }
+        const BOOL wsInExtUpdate = isWs && nm_v2_is_ws_in_external_update();
         const BOOL wsAsyncOk = isWs && !sWsInlineCommit && _queue->_rtSubmitExecutor != nullptr &&
                                !hasPresentAtCommit && !hasCapWrite &&
                                (!hasExtIosWrite || wsInExtUpdate);
@@ -33237,13 +33299,21 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
              (!isWs && ((isGlQueue && sGlAsyncCommit) ||
                         (!isGlQueue && (_diagDispatchCount + _diagDrawCount) >= inlineLimit))));
         const BOOL preferInline = inlineCommitEnabled && !shouldOffloadAsync;
+        if (isWs) {
+            if (preferInline) gNmWsDbgInline.fetch_add(1u, std::memory_order_relaxed);
+            else gNmWsDbgAsync.fetch_add(1u, std::memory_order_relaxed);
+            if (hasExtIosWrite) gNmWsDbgExtIos.fetch_add(1u, std::memory_order_relaxed);
+            if (hasPresentAtCommit) gNmWsDbgPres.fetch_add(1u, std::memory_order_relaxed);
+            if (hasCapWrite) gNmWsDbgCap.fetch_add(1u, std::memory_order_relaxed);
+            nm_v2_ws_dbg_tick();
+        }
         if (isWs && __builtin_expect(gNmCpuProf.active.load(std::memory_order_relaxed), 0)) {
             if (preferInline) gNmCpuProf.wsCommitInline.fetch_add(1u, std::memory_order_relaxed);
             else gNmCpuProf.wsCommitAsync.fetch_add(1u, std::memory_order_relaxed);
         }
         [_queue _commitBuffer:self preferInline:preferInline];
         if (__builtin_expect((hasCapWrite && !hasPresentAtCommit && !_hasShadowAtCommit) ||
-                             (isWs && !sWsInlineCommit && hasExtIosWrite && !wsAsyncOk && !_hasShadowAtCommit), 0)) {
+                             (!preferInline && isWs && !sWsInlineCommit && hasExtIosWrite && !wsAsyncOk && !_hasShadowAtCommit), 0)) {
             [self waitUntilScheduled];
         }
         nm_v2_cpuprof_on_commit();
@@ -33285,6 +33355,9 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
                 (e2 && e2[0] != '\0' && e2[0] != '0')) ? YES : NO;
     }();
     const BOOL isWs = nm_v2_is_window_server_proc();
+    if (isWs) {
+        gNmWsDbgCaw.fetch_add(1u, std::memory_order_relaxed);
+    }
     if (isWs && __builtin_expect(gNmCpuProf.active.load(std::memory_order_relaxed), 0)) {
         gNmCpuProf.wsCommitAndWait.fetch_add(1u, std::memory_order_relaxed);
     }
@@ -33294,13 +33367,10 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
     // Rust plan + PM4 emit + kernel SubmitManifestFlex with main-thread encoding of the next CB
     // (saving ~1.5-2.0 ms/frame on Thread 0), while `finishExternalUpdate` drains all pending
     // submissions strictly before handing the frame to DPU scanout (zero race).
-    if (_queue && isWs && !sWsSyncCaw && pthread_main_np() != 0 &&
+    if (_queue && isWs && !sWsSyncCaw &&
         _queue->_rtSubmitExecutor != nullptr && _hasGpuCommands &&
-        gNmWsFinishHooked.load(std::memory_order_acquire) &&
-        gNmWsInExternalUpdate.load(std::memory_order_acquire)) {
-        const uint64_t nowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-        const uint64_t startNs = gNmWsExternalUpdateStartNs.load(std::memory_order_relaxed);
-        if (nowNs >= startNs && (nowNs - startNs) < 150000000ULL) {
+        nm_v2_is_ws_in_external_update()) {
+        {
             BOOL canAsync = NO;
             NMV2_LOCK(self) {
                 canAsync = (!_hasDirectCaptureWrite &&
@@ -33311,6 +33381,8 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
                             _error == nil);
             }
             if (canAsync) {
+                gNmWsDbgAsync.fetch_add(1u, std::memory_order_relaxed);
+                nm_v2_ws_dbg_tick();
                 if (__builtin_expect(gNmCpuProf.active.load(std::memory_order_relaxed), 0)) {
                     gNmCpuProf.wsCommitAsync.fetch_add(1u, std::memory_order_relaxed);
                 }
@@ -33318,9 +33390,17 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
                 nm_v2_cpuprof_on_commit();
                 return ([self status] != MTLCommandBufferStatusError);
             }
+            gNmWsDbgBlock.fetch_add(1u, std::memory_order_relaxed);
         }
     }
     if (_queue) {
+        if (isWs) {
+            gNmWsDbgInline.fetch_add(1u, std::memory_order_relaxed);
+            if (_hasDirectCaptureWrite) gNmWsDbgCap.fetch_add(1u, std::memory_order_relaxed);
+            if (_presentedDrawables.count > 0) gNmWsDbgPres.fetch_add(1u, std::memory_order_relaxed);
+            if (_hasExternalIosurfaceWrite) gNmWsDbgExtIos.fetch_add(1u, std::memory_order_relaxed);
+            nm_v2_ws_dbg_tick();
+        }
         if (isWs && __builtin_expect(gNmCpuProf.active.load(std::memory_order_relaxed), 0)) {
             gNmCpuProf.wsCommitInline.fetch_add(1u, std::memory_order_relaxed);
         }
