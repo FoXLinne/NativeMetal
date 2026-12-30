@@ -1428,14 +1428,18 @@ static inline BOOL nm_v2_cpu_accessible_storage(MTLStorageMode mode) {
 
 // Chip-aware Shared-RT UBWC 4.0 policy:
 // Explicit NATIVE_METAL_DISABLE_SHARED_RT_UBWC ("0" -> allow, non-empty non-"0" -> disable) always wins.
-// Default OFF on Adreno 740 (0x43050a01 / unknown) so ANGLE/Skia/Steam MTLStorageModeShared render targets
+// Default OFF on macOS Adreno 740/725 (0x43050a01 / unknown) so ANGLE/Skia/Steam MTLStorageModeShared render targets
 // use direct CPU linear replaceRegion:/getBytes: instead of unordered cross-queue _internalUploadQueue A2D
-// blits over shared 64x16 UBWC tiles (while Private/Memoryless RTs keep UBWC 4.0 ON), and ON on A750.
+// blits over shared 64x16 UBWC tiles (while Private/Memoryless RTs keep UBWC 4.0 ON). Default ON on A750
+// and on iOS Adreno 740/725 (PR #147, overridable via NATIVE_METAL_DISABLE_SHARED_RT_UBWC).
 static inline BOOL nm_v2_shared_rt_ubwc_allowed(uint32_t chipId) {
     const char *e = getenv("NATIVE_METAL_DISABLE_SHARED_RT_UBWC");
     if (e != nullptr && e[0] != '\0') {
         return (strcmp(e, "0") == 0) ? YES : NO;
     }
+#if defined(TARGET_OS_IOS) && TARGET_OS_IOS
+    if (chipId == NM_ADRENO740_CHIP_ID || chipId == NM_ADRENO725_CHIP_ID) return YES;
+#endif
     return (chipId == NM_ADRENO750_CHIP_ID) ? YES : NO;
 }
 #if NM_V2_HAS_AIR_REFLECTION_TYPES
@@ -20109,7 +20113,15 @@ static inline BOOL nm_v2_diag_sky_enabled() {
 // Shared heap color texture layout decision used identically by both
 // heapTextureSizeAndAlignWithDescriptor: and _newHeapTextureWithDescriptor:
 // so explicit placement offsets and allocated sizes always match bit-for-bit.
-static inline BOOL nm_v2_tiled63_mips_enabled(uint32_t chipId, MTLStorageMode storage) {
+static inline BOOL nm_v2_tiled63_mips_enabled(uint32_t chipId, MTLTextureDescriptor *desc, uint32_t fmt) {
+    const MTLStorageMode storage = desc.storageMode;
+    // Keep A740 small private render targets eligible for the linear slab.
+    if (chipId == NM_ADRENO740_CHIP_ID && storage == MTLStorageModePrivate &&
+        desc.textureType == MTLTextureType2D && desc.mipmapLevelCount == 1 &&
+        (desc.usage & MTLTextureUsageRenderTarget) && (uint64_t)desc.width * desc.height < 16384u) return NO;
+    // Shared BC uploads and readbacks on A725/A740 use linear block rows.
+    if ((chipId == NM_ADRENO725_CHIP_ID || chipId == NM_ADRENO740_CHIP_ID) &&
+        nm_v2_cpu_accessible_storage(storage) && nm_v2_is_bc_format(fmt)) return NO;
     static const int sEnv = []() -> int {
         const char *e = getenv("NATIVE_METAL_DISABLE_TILED_MIPS");
         if (e != nullptr && e[0] != '\0') return (strcmp(e, "0") == 0) ? 1 : 0;
@@ -20117,7 +20129,8 @@ static inline BOOL nm_v2_tiled63_mips_enabled(uint32_t chipId, MTLStorageMode st
     }();
     if (sEnv >= 0) return sEnv != 0;
     return chipId == NM_ADRENO750_CHIP_ID ||
-        (chipId == NM_ADRENO725_CHIP_ID && storage == MTLStorageModePrivate);
+        chipId == NM_ADRENO740_CHIP_ID ||
+        chipId == NM_ADRENO725_CHIP_ID;
 }
 
 static inline BOOL nm_v2_multimip_ubwc_enabled(void) {
@@ -20299,7 +20312,7 @@ static inline uint16_t nm_v2_heap_color_layout_for_desc(MTLTextureDescriptor *de
     // v264: Enable Adreno 750 TILE6_3 (TILE_ALL) for multi-mip, multi-slice (2DArray/Cube),
     // BC/ASTC compressed, and Private/ShaderRead heap color textures so TPL1/UCHE get full 2D
     // macrotile cache locality instead of LINEAR thrashing.
-    if (nm_v2_tiled63_mips_enabled(chipId, desc.storageMode) &&
+    if (nm_v2_tiled63_mips_enabled(chipId, desc, fmt) &&
         nm_v2_is_tiled63_color_tex_type(desc.textureType) &&
         !nm_v2_has_16bit_tiled63_view_hazard(desc, fmt)) {
         if ((mips > 1 || slices > 1) && (desc.width >= 16 || desc.height >= 16)) {
@@ -46136,7 +46149,8 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
     const BOOL isBgra8Fmt = (fmt == NM_FMT_BGRA8_UNORM || fmt == NM_FMT_BGRA8_UNORM_SRGB);
     const uint64_t srRawBytes = (uint64_t)desc.width * (uint64_t)desc.height * (uint64_t)srBpp;
     const BOOL isSharedSrTiled =
-        (isA750 && !sDisableSharedSrTiled && !nm_v2_is_window_server_proc() &&
+        ((isA750 || chipId == NM_ADRENO740_CHIP_ID || chipId == NM_ADRENO725_CHIP_ID) &&
+         !sDisableSharedSrTiled && !nm_v2_is_window_server_proc() &&
          isCpuAccessibleTex &&
          !isDepthStencil && !isSharedRtUbwc && isSharedSrPot2d && !isBgra8Fmt &&
          ((desc.usage & MTLTextureUsageShaderRead) != 0) &&
@@ -46532,7 +46546,7 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
         NmV2LinearMipLayout mipLayout{};
         uint16_t chosenLayout = NM_LAYOUT_LINEAR;
         int32_t mrc = NM_V2_ERR_UNSUPPORTED;
-        if (nm_v2_tiled63_mips_enabled(chipId, desc.storageMode) &&
+        if (nm_v2_tiled63_mips_enabled(chipId, desc, fmt) &&
             nm_v2_is_tiled63_color_tex_type(desc.textureType) &&
             (desc.width >= 16 || desc.height >= 16) &&
             !nm_v2_has_16bit_tiled63_view_hazard(desc, fmt)) {
@@ -46636,7 +46650,7 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
     // or non-UBWC Private/RT formats >= 16x16) use TILE6_3 macrotile layout. Small Shared UI glyphs
     // stay on the fast linear small-slab path below.
     const BOOL isBc = (nm_v2_is_bc_format(fmt) != 0u);
-    if (nm_v2_tiled63_mips_enabled(chipId, desc.storageMode) && sampleCount == 1 && !is3D && mips == 1 && layers == 1 &&
+    if (nm_v2_tiled63_mips_enabled(chipId, desc, fmt) && sampleCount == 1 && !is3D && mips == 1 && layers == 1 &&
         nm_v2_is_tiled63_color_tex_type(desc.textureType) &&
         desc.width >= 16 && desc.height >= 16 &&
         !nm_v2_has_16bit_tiled63_view_hazard(desc, fmt) &&
@@ -47402,7 +47416,15 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
         //   IOSurfaceID in CFSTR("Opd2404UbwcSurfId") so both subsequent producer frames AND cross-
         //   process WindowServer/screencapture consumers bind the identical UBWC4 companion!
         const BOOL nativeSize=desc.width==3000u && (desc.height==2120u || desc.height==2030u) && bpr==12032u;
+#if TARGET_OS_IPHONE
+        const BOOL ubwcScanoutSizeOk =
+            nm_v2_is_window_server_proc() &&
+            ((desc.width >= 720u && desc.height >= 1280u) ||
+             (desc.width >= 1280u && desc.height >= 720u)) &&
+            allocSize >= (1ULL << 20);
+#else
         const BOOL ubwcScanoutSizeOk = nativeSize || (desc.width >= 512u && desc.height >= 512u && allocSize >= (1ULL << 20));
+#endif
         const BOOL geomUbwcScanoutEligible =
             (ubwcScanoutSizeOk && planeCount <= 1u && plane == 0u && !bindBiPlanarYCbCr &&
              (fmt == NM_FMT_BGRA8_UNORM || fmt == NM_FMT_BGRA8_UNORM_SRGB) &&

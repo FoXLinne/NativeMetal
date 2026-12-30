@@ -3877,7 +3877,7 @@ static void test_chip_aware_single_sample_and_air_flags(id<MTLDevice> dev) {
     assert(heapMip && nm_v2_host_test_texture_layout(heapMip) == NM_LAYOUT_TILED_6_3);
     mipDesc.storageMode = MTLStorageModeShared;
     id<MTLTexture> sharedMip = [dev newTextureWithDescriptor:mipDesc];
-    assert(sharedMip && nm_v2_host_test_texture_layout(sharedMip) == NM_LAYOUT_LINEAR);
+    assert(sharedMip && nm_v2_host_test_texture_layout(sharedMip) == NM_LAYOUT_TILED_6_3);
     (void)nm_v2_host_test_set_chip_id(dev, NM_AIR_CHIP_ADRENO_740);
 
     // Empty env strings must fall back to chip default (A740 -> single-sample ON, tier2 ON).
