@@ -4953,34 +4953,10 @@ private:
             nir_deref_instr *d = nir_build_deref_array(&b_, nir_build_deref_var(&b_, var), widx);
             nir_def *w = nir_load_deref(&b_, d);
             if (elem_bytes == 4) {
-                uint64_t bo_c = 0;
-                if (eval_const_u64(bo, bo_c) && (bo_c & 3u) == 0u) {
-                    lanes[i] = w;
-                } else {
-                    nir_def *mis = nir_iand_imm(&b_, bo, 3);
-                    nir_def *nz = nir_ine_imm(&b_, mis, 0);
-                    nir_def *widx1 = nir_bcsel(&b_, nz, nir_iadd_imm(&b_, widx, 1), widx);
-                    nir_def *w1 = nir_load_deref(&b_, nir_build_deref_array(&b_, nir_build_deref_var(&b_, var), widx1));
-                    nir_def *sh = nir_ishl_imm(&b_, mis, 3);
-                    nir_def *rsh = nir_isub_imm(&b_, 32, sh);
-                    lanes[i] = nir_bcsel(&b_, nz, nir_ior(&b_, nir_ushr(&b_, w, sh), nir_ishl(&b_, w1, rsh)), w);
-                }
+                lanes[i] = w;
             } else if (elem_bytes == 2) {
-                uint64_t bo_c = 0;
-                nir_def *v16 = nullptr;
-                if (eval_const_u64(bo, bo_c) && (bo_c & 1u) == 0u) {
-                    nir_def *sh = nir_ishl_imm(&b_, nir_iand_imm(&b_, bo, 2), 3);
-                    v16 = nir_u2u16(&b_, nir_ushr(&b_, w, sh));
-                } else {
-                    nir_def *mis = nir_iand_imm(&b_, bo, 3);
-                    nir_def *cross = nir_ieq_imm(&b_, mis, 3);
-                    nir_def *sh = nir_ishl_imm(&b_, mis, 3);
-                    nir_def *lo = nir_ushr(&b_, w, sh);
-                    nir_def *widx1 = nir_bcsel(&b_, cross, nir_iadd_imm(&b_, widx, 1), widx);
-                    nir_def *w1 = nir_load_deref(&b_, nir_build_deref_array(&b_, nir_build_deref_var(&b_, var), widx1));
-                    nir_def *hi = nir_ishl_imm(&b_, w1, 8);
-                    v16 = nir_u2u16(&b_, nir_bcsel(&b_, cross, nir_ior(&b_, lo, hi), lo));
-                }
+                nir_def *sh = nir_ishl_imm(&b_, nir_iand_imm(&b_, bo, 2), 3);
+                nir_def *v16 = nir_u2u16(&b_, nir_ushr(&b_, w, sh));
                 lanes[i] = (fp && bs == 32) ? nir_f2f32(&b_, v16) : v16;
             } else if (elem_bytes == 1) {
                 nir_def *sh = nir_ishl_imm(&b_, nir_iand_imm(&b_, bo, 3), 3);
@@ -5010,49 +4986,14 @@ private:
             nir_def *widx = nir_ushr_imm(&b_, bo, 2);
             nir_deref_instr *d = nir_build_deref_array(&b_, nir_build_deref_var(&b_, var), widx);
             if (elem_bytes == 4) {
-                uint64_t bo_c = 0;
-                if (eval_const_u64(bo, bo_c) && (bo_c & 3u) == 0u) {
-                    nir_store_deref(&b_, d, lane, 1);
-                } else {
-                    nir_def *mis = nir_iand_imm(&b_, bo, 3);
-                    nir_def *nz = nir_ine_imm(&b_, mis, 0);
-                    nir_def *sh = nir_ishl_imm(&b_, mis, 3);
-                    nir_def *rsh = nir_isub_imm(&b_, 32, sh);
-                    nir_def *cur0 = nir_load_deref(&b_, d);
-                    nir_def *mask0 = nir_inot(&b_, nir_ishl(&b_, nir_imm_int(&b_, 0xFFFFFFFFu), sh));
-                    nir_def *upd0 = nir_ior(&b_, nir_iand(&b_, cur0, mask0), nir_ishl(&b_, lane, sh));
-                    nir_store_deref(&b_, d, upd0, 1);
-                    nir_if *nif = nir_push_if(&b_, nz);
-                    nir_deref_instr *d1 = nir_build_deref_array(&b_, nir_build_deref_var(&b_, var), nir_iadd_imm(&b_, widx, 1));
-                    nir_def *cur1 = nir_load_deref(&b_, d1);
-                    nir_def *mask1 = nir_inot(&b_, nir_ushr(&b_, nir_imm_int(&b_, 0xFFFFFFFFu), rsh));
-                    nir_def *upd1 = nir_ior(&b_, nir_iand(&b_, cur1, mask1), nir_ushr(&b_, lane, rsh));
-                    nir_store_deref(&b_, d1, upd1, 1);
-                    nir_pop_if(&b_, nif);
-                }
+                nir_store_deref(&b_, d, lane, 1);
             } else if (elem_bytes == 2) {
                 nir_def *v16 = (is_half && bs == 32) ? nir_f2f16(&b_, lane) : lane;
-                nir_def *v32 = nir_u2u32(&b_, v16);
                 nir_def *cur = nir_load_deref(&b_, d);
-                uint64_t bo_c = 0;
-                if (eval_const_u64(bo, bo_c) && (bo_c & 1u) == 0u) {
-                    nir_def *sh = nir_ishl_imm(&b_, nir_iand_imm(&b_, bo, 2), 3);
-                    nir_def *mask = nir_inot(&b_, nir_ishl(&b_, nir_imm_int(&b_, 0xFFFF), sh));
-                    nir_def *upd = nir_ior(&b_, nir_iand(&b_, cur, mask), nir_ishl(&b_, v32, sh));
-                    nir_store_deref(&b_, d, upd, 1);
-                } else {
-                    nir_def *mis = nir_iand_imm(&b_, bo, 3);
-                    nir_def *sh = nir_ishl_imm(&b_, mis, 3);
-                    nir_def *mask = nir_inot(&b_, nir_ishl(&b_, nir_imm_int(&b_, 0xFFFF), sh));
-                    nir_def *upd = nir_ior(&b_, nir_iand(&b_, cur, mask), nir_ishl(&b_, v32, sh));
-                    nir_store_deref(&b_, d, upd, 1);
-                    nir_if *nif = nir_push_if(&b_, nir_ieq_imm(&b_, mis, 3));
-                    nir_deref_instr *d1 = nir_build_deref_array(&b_, nir_build_deref_var(&b_, var), nir_iadd_imm(&b_, widx, 1));
-                    nir_def *cur1 = nir_load_deref(&b_, d1);
-                    nir_def *upd1 = nir_ior(&b_, nir_iand_imm(&b_, cur1, ~0xFFu), nir_ushr_imm(&b_, v32, 8));
-                    nir_store_deref(&b_, d1, upd1, 1);
-                    nir_pop_if(&b_, nif);
-                }
+                nir_def *sh = nir_ishl_imm(&b_, nir_iand_imm(&b_, bo, 2), 3);
+                nir_def *mask = nir_inot(&b_, nir_ishl(&b_, nir_imm_int(&b_, 0xFFFF), sh));
+                nir_def *upd = nir_ior(&b_, nir_iand(&b_, cur, mask), nir_ishl(&b_, nir_u2u32(&b_, v16), sh));
+                nir_store_deref(&b_, d, upd, 1);
             } else if (elem_bytes == 1) {
                 nir_def *v32 = (bs == 1) ? nir_b2i32(&b_, lane) : nir_iand_imm(&b_, nir_u2u32(&b_, lane), 0xFF);
                 nir_def *cur = nir_load_deref(&b_, d);
