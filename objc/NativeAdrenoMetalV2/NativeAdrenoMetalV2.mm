@@ -40310,6 +40310,69 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
                         (unsigned long long)(descPool ? (descPool->_res.gpu_va + descPoolOff) : 0ULL),
                         uboSlot, uboD0, uboD1);
     }
+#if TARGET_OS_IPHONE && !defined(NM_V2_HOST_TEST)
+    {
+        static const bool sIsGeekbench = []() {
+            const char *p = getprogname();
+            return p && strstr(p, "Geekbench") != nullptr;
+        }();
+        if (sIsGeekbench && _pipeline) {
+            const char *fnName = (_pipeline->_function && _pipeline->_function->_name)
+                ? _pipeline->_function->_name.UTF8String : "?";
+            char cline[64];
+            snprintf(cline, sizeof(cline), "C %.22s %lux%lu@%lux%lu r%u/%u i%u s%u p%u%s",
+                     fnName,
+                     (unsigned long)threadgroupsPerGrid.width,
+                     (unsigned long)threadgroupsPerGrid.height,
+                     (unsigned long)threadsPerThreadgroup.width,
+                     (unsigned long)threadsPerThreadgroup.height,
+                     _pipeline->_fullRegs, _pipeline->_halfRegs,
+                     _pipeline->_instrlenBlocks,
+                     _pipeline->_sharedSizeBytes,
+                     _pipeline->_pvtmemSizePerItem,
+                     _pipeline->_isUboDivSpecialized ? "U" : "");
+            static char sLastCs[64]{};
+            if (strcmp(cline, sLastCs) != 0) {
+                memcpy(sLastCs, cline, sizeof(sLastCs));
+                nm_ios_report_metadata(cline);
+            }
+            if (strstr(fnName, "ndArrayIdentity") &&
+                threadsPerThreadgroup.width == 10 && threadsPerThreadgroup.height == 16) {
+                static bool sDumpedNd = false;
+                if (!sDumpedNd) {
+                    sDumpedNd = true;
+                    const size_t ir3Len = (_pipeline->_function && _pipeline->_function->_ir3Bytecode)
+                        ? (size_t)_pipeline->_function->_ir3Bytecode.length : 0u;
+                    char iline[64];
+                    snprintf(iline, sizeof(iline),
+                             "I t%u f%x b%u c%u u%x w%x g%x/%x l%x n%lux%lu d%d z%zu",
+                             _pipeline->_threadsizeMode, _pipeline->_reflectFlags,
+                             _pipeline->_branchstack, _pipeline->_constlenVec4s,
+                             _pipeline->_uboSlotMask, _pipeline->_rwBufSlotMask,
+                             _pipeline->_wgidConstid, _pipeline->_wgoffsetConstid,
+                             _pipeline->_localIdRegid,
+                             (unsigned long)nonUniformThreads.width,
+                             (unsigned long)nonUniformThreads.height,
+                             indirectBuf ? 1 : 0, ir3Len);
+                    nm_ios_report_metadata(iline);
+                    if (ir3Len > 240u) {
+                        const uint8_t *bp = (const uint8_t *)_pipeline->_function->_ir3Bytecode.bytes;
+                        const size_t cap = ir3Len < 480u ? ir3Len : 480u;
+                        for (size_t off = 240u, slot = 0u; off < cap && slot < 10u; off += 24u, ++slot) {
+                            char hline[64];
+                            int pos = snprintf(hline, sizeof(hline), "H%zu ", slot);
+                            const size_t chunk = (cap - off < 24u) ? (cap - off) : 24u;
+                            for (size_t j = 0u; j < chunk && pos + 2 < (int)sizeof(hline); ++j) {
+                                pos += snprintf(hline + pos, sizeof(hline) - pos, "%02x", bp[off + j]);
+                            }
+                            nm_ios_report_metadata(hline);
+                        }
+                    }
+                }
+            }
+        }
+    }
+#endif
     static const char *sDumpCsDir = getenv("NATIVE_METAL_DUMP_CS_DIR");
     if (sDumpCsDir && sDumpCsDir[0] != '\0' && poolBase != nullptr) {
         static std::mutex sDumpCsMu;
