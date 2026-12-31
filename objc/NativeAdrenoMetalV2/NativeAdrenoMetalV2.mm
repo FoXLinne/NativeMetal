@@ -4418,6 +4418,23 @@ static void nm_v2_rotate_writeback_plane(uint8_t *dstPhys, size_t physBpr, size_
 //       [B10<<6, G10<<6, R10<<6, A10<<6] (10 bits in MSBs [15:6], LSBs [5:0] = 0)
 //   - Linear mapping: float = (raw10 - 384.0f) / 510.0f  (range [-0.752941, +1.25098])
 //   - _sRGB variants: odd-symmetric extended sRGB EOTF/OETF on RGB; Alpha stays linear.
+// WebKit uses opaque linear w30r tiles for its SDR backing store even
+// on devices that do not advertise extended XR. A725 can render and sample
+// these as packed BGR10A2. The compositor can import
+// the surface before the first WebKit render, so it must select the same
+// storage from the layout alone. Do not depend on late IOSurface metadata.
+// Keep private, alpha-bearing and gamma-encoded XR textures on FP16.
+static bool nm_v2_web_tile_producer(uint32_t chip, MTLPixelFormat fmt) {
+#if TARGET_OS_IPHONE
+    if (chip != NM_ADRENO725_CHIP_ID || fmt != MTLPixelFormatBGR10_XR) return false;
+    const char *program = getprogname();
+    return program && !strcmp(program, "com.apple.WebKit.GPU");
+#else
+    (void)chip; (void)fmt;
+    return false;
+#endif
+}
+
 static inline BOOL nm_v2_is_xr10_mtl_format(MTLPixelFormat fmt) {
     return fmt == MTLPixelFormatBGRA10_XR ||
            fmt == MTLPixelFormatBGRA10_XR_sRGB ||
@@ -48395,7 +48412,12 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
     const bool xr10Panel = nm_v2_xr10::usesFP16(desc.pixelFormat) &&
         nm_v2_xr10::scanout(NM_V2_XR10_PANEL_LAYOUT, surfFourCC, planeCount, plane,
                             desc.width, desc.height, planeHeight, planeRelToSurf, bpr, allocSize, planeBytes);
-    const BOOL xr10Shadow = (!bindBiPlanarYCbCr && !xr10Panel && nm_v2_is_xr10_mtl_format(desc.pixelFormat));
+    const bool webTileLayout = !xr10Panel && !bindBiPlanarYCbCr &&
+        desc.pixelFormat == MTLPixelFormatBGR10_XR && surfFourCC == 0x77333072u &&
+        planeCount <= 1 && plane == 0 && nm_v2_state_chip_id(st) == NM_ADRENO725_CHIP_ID;
+    const bool packedWebTile = webTileLayout &&
+        (nm_v2_is_window_server_proc() || nm_v2_web_tile_producer(nm_v2_state_chip_id(st), desc.pixelFormat));
+    const BOOL xr10Shadow = (!packedWebTile && !bindBiPlanarYCbCr && !xr10Panel && nm_v2_is_xr10_mtl_format(desc.pixelFormat));
     const BOOL packedPlane = nm_v2_planar::isPackedPlane(rawMtlFmt);
     if (packedPlane && (!nm_v2_planar::packedPlaneSurface(rawMtlFmt, surfFourCC, planeCount, plane) ||
                         nm_v2_desc_rotation(desc) != 0u)) {
@@ -48412,7 +48434,8 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
     // The shadow of a packed plane covers the whole plane, so textures of different sizes over it share one.
     const BOOL codecShadow = xr10Shadow || packedPlane;
     const uint16_t xr10MtlFmt = codecShadow ? (uint16_t)rawMtlFmt : 0u;
-    const uint16_t fmt = bindBiPlanarYCbCr ? ycbcrFmt :
+    const uint16_t fmt = packedWebTile ? nm_v2_map_mtl_pixel_format(MTLPixelFormatBGR10A2Unorm) :
+        bindBiPlanarYCbCr ? ycbcrFmt :
         nm_v2_map_mtl_pixel_format((xr10Panel || xr10Shadow) ? (uint64_t)MTLPixelFormatRGBA16Float : rawMtlFmt);
     const uint32_t surfId = IOSurfaceGetID(iosurface);
     // Reserve anchor BEFORE checking Opd2404UbwcSurfId or importing linear/UBWC roots so a
@@ -49863,7 +49886,7 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
     tex->_xr10FP16 = (xr10Panel || xr10Shadow);
     tex->_gpuReadOnly = activeGpuRo;
     nm_v2_init_swizzle_from_channels(desc.swizzle, tex->_swizzle);
-    if (tex->_xr10FP16) {
+    if (tex->_xr10FP16 || packedWebTile) {
         nm_v2_apply_xr10_alpha_swizzle(desc.pixelFormat, desc.swizzle, tex->_swizzle);
     }
     if (bindBiPlanarYCbCr && rawMtlFmt >= 500u && rawMtlFmt <= 505u) {
@@ -53506,10 +53529,10 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
     for (NSUInteger i = 0; i < 8; ++i) {
         MTLRenderPipelineColorAttachmentDescriptor *ca = descriptor.colorAttachments[i];
         if (!ca || ca.pixelFormat == MTLPixelFormatInvalid) continue;
-        // Match the physical RGBA16Float storage used for all emulated XR10
-        // render targets (552..555) when configuring GMEM and blending.
-        const MTLPixelFormat physical = nm_v2_is_xr10_mtl_format(ca.pixelFormat)
-            ? MTLPixelFormatRGBA16Float : ca.pixelFormat;
+        // Match the packed WebKit target when configuring GMEM and blending.
+        const MTLPixelFormat physical = nm_v2_web_tile_producer(nm_v2_state_chip_id(st), ca.pixelFormat)
+            ? MTLPixelFormatBGR10A2Unorm
+            : nm_v2_is_xr10_mtl_format(ca.pixelFormat) ? MTLPixelFormatRGBA16Float : ca.pixelFormat;
         const uint16_t mapped = nm_v2_map_mtl_pixel_format((uint64_t)physical);
         if (mapped == NM_FMT_NONE) {
             nm_v2_oslog_err("newRenderPSO -> nil (unsupported color[%lu] mtlFmt=%lu vs=%s fs=%s)",

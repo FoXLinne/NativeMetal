@@ -5771,7 +5771,7 @@ static void test_iosurface_active_ro_then_rw_shadow_fallback(id<MTLDevice> dev) 
             @autoreleasepool {
                 // Hold an Active RO compositor texture on dstSurf while present_iosurface builds
                 // both src_texture and dst_texture via CASurface::metal_texture (usage=5).
-                id<MTLTexture> compRo = [dev newTextureWithDescriptor:compRoDesc iosurface:dstSurf plane:0];
+                __attribute__((objc_precise_lifetime)) id<MTLTexture> compRo = [dev newTextureWithDescriptor:compRoDesc iosurface:dstSurf plane:0];
                 assert(compRo != nil);
 
                 id<MTLTexture> srcTex = [dev newTextureWithDescriptor:caDesc iosurface:srcSurf plane:0];
@@ -6969,6 +6969,39 @@ static void test_xr_submit_publication(id<MTLDevice> dev) {
     assert(cb.status == MTLCommandBufferStatusCompleted);
     CFRelease(surface);
     printf("PASS: XR tile published before submit waiter returns\n");
+}
+
+static void test_web_tile_import(id<MTLDevice> dev) {
+    const uint32_t orig = nm_v2_host_test_set_chip_id(dev, NM_AIR_CHIP_ADRENO_725);
+    for (unsigned i = 0; i != 4; ++i) {
+        @autoreleasepool {
+            nm_v2_host_test_set_ws_proc_override(i == 0 ? 0 : 1);
+            nm_v2_host_test_set_chip_id(dev, i == 2 ? NM_AIR_CHIP_ADRENO_740 : NM_AIR_CHIP_ADRENO_725);
+            NSDictionary *props = @{
+                (__bridge NSString *)kIOSurfaceWidth: @256,
+                (__bridge NSString *)kIOSurfaceHeight: @256,
+                (__bridge NSString *)kIOSurfaceBytesPerElement: @4,
+                (__bridge NSString *)kIOSurfaceBytesPerRow: @1024,
+                (__bridge NSString *)kIOSurfacePixelFormat: @(0x77333072u),
+            };
+            IOSurfaceRef surface = IOSurfaceCreate((__bridge CFDictionaryRef)props);
+            assert(surface);
+            const MTLPixelFormat format = i == 3 ? MTLPixelFormatBGR10_XR_sRGB : MTLPixelFormatBGR10_XR;
+            MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:format
+                                                                                          width:256 height:256 mipmapped:NO];
+            td.storageMode = MTLStorageModeShared;
+            td.usage = MTLTextureUsageShaderRead;
+            id<MTLTexture> tex = [dev newTextureWithDescriptor:td iosurface:surface plane:0];
+            BOOL shadow = NO;
+            assert(tex && tex.pixelFormat == format);
+            assert(nm_v2_host_test_texture_backing_info(tex, &shadow, nullptr, nullptr));
+            assert(shadow == (i != 1));
+            CFRelease(surface);
+        }
+    }
+    nm_v2_host_test_set_ws_proc_override(-1);
+    nm_v2_host_test_set_chip_id(dev, orig);
+    printf("PASS: only the A725 compositor imports linear WebKit tiles as packed BGR10A2\n");
 }
 
 static void test_ubwc_companion_state_machine(id<MTLDevice> dev) {
@@ -8756,6 +8789,7 @@ int main() {
         assert(dev != nil);
         NMV2_RUN_TEST(test_xr_upload);
         NMV2_RUN_TEST(test_xr_submit_publication, dev);
+        NMV2_RUN_TEST(test_web_tile_import, dev);
         NMV2_RUN_TEST(test_format_table_parity);
         NMV2_RUN_TEST(test_device_buffer_and_empty_command_buffer, dev);
         NMV2_RUN_TEST(test_base_limits_table, dev);
