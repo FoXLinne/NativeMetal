@@ -20879,24 +20879,14 @@ static inline BOOL nm_v2_diag_sky_enabled() {
 // Shared heap color texture layout decision used identically by both
 // heapTextureSizeAndAlignWithDescriptor: and _newHeapTextureWithDescriptor:
 // so explicit placement offsets and allocated sizes always match bit-for-bit.
-static inline BOOL nm_v2_tiled63_mips_enabled(uint32_t chipId, MTLTextureDescriptor *desc, uint32_t fmt) {
-    const MTLStorageMode storage = desc.storageMode;
-    // Keep A740 small private render targets eligible for the linear slab.
-    if (chipId == NM_ADRENO740_CHIP_ID && storage == MTLStorageModePrivate &&
-        desc.textureType == MTLTextureType2D && desc.mipmapLevelCount == 1 &&
-        (desc.usage & MTLTextureUsageRenderTarget) && (uint64_t)desc.width * desc.height < 16384u) return NO;
-    // Shared BC uploads and readbacks on A725/A740 use linear block rows.
-    if ((chipId == NM_ADRENO725_CHIP_ID || chipId == NM_ADRENO740_CHIP_ID) &&
-        nm_v2_cpu_accessible_storage(storage) && nm_v2_is_bc_format(fmt)) return NO;
+static inline BOOL nm_v2_tiled63_mips_enabled(uint32_t chipId) {
     static const int sEnv = []() -> int {
         const char *e = getenv("NATIVE_METAL_DISABLE_TILED_MIPS");
         if (e != nullptr && e[0] != '\0') return (strcmp(e, "0") == 0) ? 1 : 0;
         return -1;
     }();
-    if (sEnv >= 0) return sEnv != 0;
-    return chipId == NM_ADRENO750_CHIP_ID ||
-        chipId == NM_ADRENO740_CHIP_ID ||
-        chipId == NM_ADRENO725_CHIP_ID;
+    return (sEnv >= 0) ? (sEnv != 0 ? YES : NO)
+                       : ((chipId == NM_ADRENO725_CHIP_ID || chipId == NM_ADRENO740_CHIP_ID || chipId == NM_ADRENO750_CHIP_ID) ? YES : NO);
 }
 
 static inline BOOL nm_v2_multimip_ubwc_enabled(void) {
@@ -21056,6 +21046,7 @@ static inline uint16_t nm_v2_heap_color_layout_for_desc(MTLTextureDescriptor *de
     const BOOL isSmallHeapMipRt =
         ((uint64_t)desc.width * (uint64_t)desc.height) < 32768ULL;
     if (nm_v2_multimip_ubwc_enabled() && !sDisableHeapUbwc && !isSmallHeapMipRt &&
+        (chipId != NM_ADRENO725_CHIP_ID || !(usage & MTLTextureUsagePixelFormatView)) &&
         (mips > 1 || slices > 1) &&
         nm_v2_is_tiled63_color_tex_type(desc.textureType) &&
         (desc.storageMode == MTLStorageModePrivate || desc.storageMode == MTLStorageModeMemoryless || sharedRtAllowed) &&
@@ -21074,7 +21065,7 @@ static inline uint16_t nm_v2_heap_color_layout_for_desc(MTLTextureDescriptor *de
     // v264: Enable Adreno 750 TILE6_3 (TILE_ALL) for multi-mip, multi-slice (2DArray/Cube),
     // BC/ASTC compressed, and Private/ShaderRead heap color textures so TPL1/UCHE get full 2D
     // macrotile cache locality instead of LINEAR thrashing.
-    if (nm_v2_tiled63_mips_enabled(chipId, desc, fmt) &&
+    if (nm_v2_tiled63_mips_enabled(chipId) &&
         nm_v2_is_tiled63_color_tex_type(desc.textureType) &&
         !nm_v2_has_16bit_tiled63_view_hazard(desc, fmt)) {
         if ((mips > 1 || slices > 1) && (desc.width >= 16 || desc.height >= 16)) {
@@ -47218,8 +47209,7 @@ static NMV2Texture *nm_v2_new_packed_plane_texture(id<MTLDevice> device, MTLText
     const BOOL isBgra8Fmt = (fmt == NM_FMT_BGRA8_UNORM || fmt == NM_FMT_BGRA8_UNORM_SRGB);
     const uint64_t srRawBytes = (uint64_t)desc.width * (uint64_t)desc.height * (uint64_t)srBpp;
     const BOOL isSharedSrTiled =
-        ((isA750 || chipId == NM_ADRENO740_CHIP_ID || chipId == NM_ADRENO725_CHIP_ID) &&
-         !sDisableSharedSrTiled && !nm_v2_is_window_server_proc() &&
+        (isA750 && !sDisableSharedSrTiled && !nm_v2_is_window_server_proc() &&
          isCpuAccessibleTex &&
          !isDepthStencil && !isSharedRtUbwc && isSharedSrPot2d && !isBgra8Fmt &&
          ((desc.usage & MTLTextureUsageShaderRead) != 0) &&
@@ -47613,7 +47603,7 @@ static NMV2Texture *nm_v2_new_packed_plane_texture(id<MTLDevice> device, MTLText
         NmV2LinearMipLayout mipLayout{};
         uint16_t chosenLayout = NM_LAYOUT_LINEAR;
         int32_t mrc = NM_V2_ERR_UNSUPPORTED;
-        if (nm_v2_tiled63_mips_enabled(chipId, desc, fmt) &&
+        if (nm_v2_tiled63_mips_enabled(chipId) &&
             nm_v2_is_tiled63_color_tex_type(desc.textureType) &&
             (desc.width >= 16 || desc.height >= 16) &&
             !nm_v2_has_16bit_tiled63_view_hazard(desc, fmt)) {
@@ -47723,7 +47713,7 @@ static NMV2Texture *nm_v2_new_packed_plane_texture(id<MTLDevice> device, MTLText
         ? (isBc || isPrivOrMem || isSharedRtUbwc || isSharedSrTiled)
         : (isSharedRtUbwc ||
            (isPrivOrMem && (isBc || (uint64_t)desc.width * (uint64_t)desc.height >= 16384ULL)));
-    if (nm_v2_tiled63_mips_enabled(chipId, desc, fmt) && sampleCount == 1 && !is3D && mips == 1 && layers == 1 &&
+    if (nm_v2_tiled63_mips_enabled(chipId) && sampleCount == 1 && !is3D && mips == 1 && layers == 1 &&
         nm_v2_is_tiled63_color_tex_type(desc.textureType) &&
         desc.width >= 16 && desc.height >= 16 &&
         !nm_v2_has_16bit_tiled63_view_hazard(desc, fmt) &&

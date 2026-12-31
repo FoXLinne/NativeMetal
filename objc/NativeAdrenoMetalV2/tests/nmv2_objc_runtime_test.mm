@@ -5875,6 +5875,33 @@ static void test_a740_shared_rt_ubwc_gate_small_slab_and_wc_iosurface(id<MTLDevi
     };
     unsetenv("NATIVE_METAL_DISABLE_SHARED_RT_UBWC");
 
+    // A CPU-updated image must not need a staging blit before each subregion update.
+    for (uint32_t chip : {NM_AIR_CHIP_ADRENO_725, NM_AIR_CHIP_ADRENO_740}) {
+        (void)nm_v2_host_test_set_chip_id(dev, chip);
+        MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+            width:256 height:256 mipmapped:NO];
+        d.storageMode = MTLStorageModeShared;
+        d.usage = MTLTextureUsageShaderRead;
+        id<MTLTexture> image = [dev newTextureWithDescriptor:d];
+        assert(image && nm_v2_host_test_texture_layout(image) == NM_LAYOUT_LINEAR);
+        const MTLRegion patch = MTLRegionMake2D(11, 5, 3, 2);
+        uint32_t src[6] = {1, 2, 3, 4, 5, 6}, dst[6] = {};
+        [image replaceRegion:patch mipmapLevel:0 withBytes:src bytesPerRow:12];
+        [image getBytes:dst bytesPerRow:12 fromRegion:patch mipmapLevel:0];
+        assert(!memcmp(src, dst, sizeof(src)));
+        if (chip == NM_AIR_CHIP_ADRENO_725) {
+            d.storageMode = MTLStorageModePrivate;
+            d.usage = MTLTextureUsageRenderTarget | MTLTextureUsagePixelFormatView;
+            d.mipmapLevelCount = 3;
+            MTLHeapDescriptor *hd = [MTLHeapDescriptor new];
+            hd.storageMode = MTLStorageModePrivate;
+            hd.size = 2 * 1024 * 1024;
+            id<MTLHeap> heap = [dev newHeapWithDescriptor:hd];
+            id<MTLTexture> tex = [heap newTextureWithDescriptor:d];
+            assert(tex && nm_v2_host_test_texture_layout(tex) == NM_LAYOUT_TILED_6_3);
+        }
+    }
+
     // 1. A740 default: Shared RT (standalone & MTLHeap) is LINEAR (zero cross-queue UBWC replaceRegion hazard),
     //    while Private RT (standalone & MTLHeap) keeps UBWC 4.0 ON!
     {
