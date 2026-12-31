@@ -23,9 +23,6 @@ extern "C" {
  * single-sample GMEM preference, subject to normal eligibility and costs. */
 #define NM_PM4_EMIT_FLAG_PREFER_GMEM_1X (1u << 2)
 
-/* FD725 uses two equal visibility streams with gen1 four-word tile selection. */
-#define NM_PM4_EMIT_FLAG_A725_CONCURRENT_BIN (1u << 3)
-
 #define NM_PM4_LRZ_MAX_SLOTS 12u
 #define NM_PM4_LRZ_TRACKER_FLAG_DISABLE_CROSS_PASS (1u << 0)
 
@@ -71,8 +68,17 @@ typedef struct NmPm4EmitConfig {
     NmPm4LrzTracker *lrz_tracker; /* optional cross-pass persistent LRZ slot tracker (NULL = intra-pass only) */
     uint64_t vsc_bo_va;         /* optional 4 KiB-aligned GPU VA for HW VSC binning streams (0 disables HW VSC) */
     uint32_t vsc_bo_bytes;      /* byte capacity of vsc_bo_va (>= 4 MiB for 32-pipe A750 VSC) */
-    uint32_t reserved_vsc;
+    uint32_t bin_preamble_dwords;    /* of nm_pm4_a740_build_bin_preamble, for BR */
+    uint64_t bin_preamble_va;        /* GPU buffer that holds its words for as long as the device lives (0: none) */
+    uint32_t bin_preamble_bv_dwords; /* for BV */
+    uint32_t reserved_bin_preamble;
 } NmPm4EmitConfig;
+
+/* The registers the CP restores when it returns to a GMEM pass after a preemption between bins (tu_emit_bin_preamble): the part for BR at
+ * the start of `words`, the part for BV NM_PM4_BIN_PREAMBLE_BV_OFFSET bytes after it. `words` holds NM_PM4_BIN_PREAMBLE_BYTES. */
+#define NM_PM4_BIN_PREAMBLE_BV_OFFSET 2048u
+#define NM_PM4_BIN_PREAMBLE_BYTES 4096u
+int32_t nm_pm4_a740_build_bin_preamble(uint32_t chip_id, uint32_t *words, uint32_t *out_dwords, uint32_t *out_bv_dwords);
 
 /* Optional occlusion query scratch configuration passed to `*_with_oq` emit entry points
  * (preserves `sizeof(NmPm4EmitConfig) == 48` backwards compatibility). */
@@ -83,10 +89,9 @@ typedef struct NmPm4OqConfig {
     NmResourceToken scratch_token;/* optional BO token (id != 0 -> added to segment bo_refs iff OQ emitted) */
 } NmPm4OqConfig;
 
-/* Intra-BO tail relocation for an IB2 body, texture descriptors, or the 32-dword
- * FD725 startup shader. `ib1_word_offset` points to the address low word in an
- * allowed packet inside `segments[segment_index]`; the uploader validates the
- * packet and places the referenced tail block at 64-byte alignment. */
+/* Intra-BO IB2 relocation entry emitted when NM_PM4_EMIT_FLAG_GMEM_IB2 outlines a multi-tile
+ * GMEM draw body. `ib1_word_offset` points to payload[0] (`IB_BASE_LO`) of a 4-dword
+ * `CP_INDIRECT_BUFFER` (0x3f) packet inside `segments[segment_index]`. */
 typedef struct NmPm4Ib2Patch {
     uint32_t segment_index;
     uint32_t ib1_word_offset;
@@ -146,13 +151,57 @@ NmEmitStatus nm_pm4_a740_emit_batch_inprocess_borrowed_with_oq(
     const uint8_t *batch_bytes, size_t batch_len, uint64_t expected_as_generation,
     const NmPm4EmitConfig *config, const NmPm4OqConfig *oq_config,
     NmPm4SegmentedResult *out_result);
+
+/* P1: Zero-copy structured CommandBatch view (eliminates flat wire_buf serialization & re-validation). */
+#define NM_PM4_VIEW_FLAG_TRUSTED_INPROCESS (1u << 0)
+
+typedef struct NmCommandBatchView {
+    uint64_t feature_bits;
+    uint64_t address_space_generation;
+    uint64_t batch_id;
+    uint32_t backend_kind;
+    uint32_t flags;
+    uint32_t view_flags;
+    uint32_t command_count;
+    uint32_t resource_count;
+    uint32_t reloc_count;
+    uint32_t fence_count;
+    uint32_t payload_bytes;
+    const NmCommandRecord *commands;
+    const NmResourceDescriptor *resources;
+    const NmRelocEntry *relocs;
+    const NmFenceDependency *fences;
+    const uint8_t *payload;
+} NmCommandBatchView;
+
+/* P2: Direct Pm4RingArena target for zero-copy single-segment IB1 + packed/patched IB2 emission. */
+typedef struct NmPm4DirectRingTarget {
+    uint8_t *ring_cpu_ptr;         /* IN: 64B-aligned start of reserved contiguous ring window */
+    uint64_t ring_gpu_iova;        /* IN: corresponding GPU IOVA */
+    uint32_t ring_capacity_bytes;  /* IN: available contiguous bytes in window */
+    uint32_t out_used_bytes;       /* OUT: 64B-aligned bytes consumed (0 if fell back to TLS) */
+    uint32_t out_ib1_bytes;        /* OUT: IB1 byte length (sub.buffers[0].bytes) */
+    uint32_t out_seg_flags;        /* OUT: segment 0 flags */
+    uint32_t out_direct_used;      /* OUT: 1 if written directly to ring, 0 if fell back to TLS */
+    uint32_t out_saw_fb_candidate; /* OUT: 1 if linear FB adapt observed a candidate */
+} NmPm4DirectRingTarget;
+
+/* Zero-copy in-process emit from Rust slice pointers with optional direct Pm4RingArena write.
+ * When `direct_ring` is non-NULL and `direct_ring->out_direct_used == 1`, PM4 IB1+IB2 has been
+ * written and patched directly into `ring_cpu_ptr` and TLS is NOT borrowed (no release needed).
+ * Otherwise `out_result` borrows TLS as in `nm_pm4_a740_emit_batch_inprocess_borrowed_with_oq`. */
+NmEmitStatus nm_pm4_a740_emit_batch_view_inprocess_borrowed_with_oq(
+    const NmCommandBatchView *view,
+    uint64_t expected_as_generation,
+    const NmPm4EmitConfig *config,
+    const NmPm4OqConfig *oq_config,
+    NmPm4DirectRingTarget *direct_ring,
+    NmPm4SegmentedResult *out_result);
+
 void nm_pm4_a740_release_borrowed(void);
 
 /* Free buffers owned by NmPm4SegmentedResult. Safe to call on zeroed structs. */
 void nm_pm4_a740_result_free(NmPm4SegmentedResult *result);
-
-/* Bounded, thread-local description of the preceding emit failure. */
-const char *nm_pm4_a740_last_error_detail(void);
 
 /* Read and clear the thread-local last failure site recorded during PM4 emit/pack. */
 int nm_pm4_a740_take_last_failure(char *site_out, size_t site_cap,
@@ -173,8 +222,6 @@ NmEmitStatus nm_pm4_a740_compile_pso_draw_state(
     uint32_t *out_words,
     uint32_t out_capacity_words,
     uint32_t *out_word_count);
-
-/* Use the runtime emitter's chip ID. Zero preserves the A740 default. */
 NmEmitStatus nm_pm4_a740_compile_pso_draw_state_for_chip(
     uint32_t chip_id,
     const NmRenderPipelinePayload *pl,
@@ -234,6 +281,11 @@ void nm_pm4_a740_set_a740_gmem_clear_ubwc_override(int state);
 void nm_pm4_a740_set_a740_3d_sysmem_1x_override(int state);
 /* Host-test override for A740 1x SYSMEM default (NATIVE_METAL_PREFER_SYSMEM_1X, -1=env, 0=off, 1=on). */
 void nm_pm4_a740_set_a740_prefer_sysmem_1x_override(int state);
+/* Hardware paths of Adreno 740. Those that Turnip enables by default are on here as well:
+ * generic-clear, subpass-fence, vsc, vsc-empty-skip, sds, vsc-indirect, vsc-fb, gmem-full (this one on
+ * Adreno 750 too). short-present has no Turnip counterpart and is off. NM_A740_DISABLE and NM_A740_ENABLE take
+ * "all" or a '+'-separated list; NM_A740_DISABLE wins. */
+int nm_pm4_a740_feature_enabled(const char *feature);
 
 /* Optional per-pass hardware CP_ALWAYS_ON_COUNTER profiler (zero overhead when unarmed). */
 /* NATIVE_METAL_PROFILE_CTRS=1 layout inside the pass-profile BO: per timestamp slot, 52 dwords of
@@ -274,6 +326,23 @@ void nm_pm4_a740_linear_fb_adapt_arm(const uint64_t *promote_sigs, uint32_t prom
                                      uint64_t probe_ts_va, uint32_t max_slots);
 uint32_t nm_pm4_a740_linear_fb_adapt_take(NmPm4LinearFbProbeEntry *out_probes, uint32_t max_probes,
                                           uint32_t *out_saw_candidate);
+
+/* Render mode by measured time (rust/native-metal-v2-ffi/src/autotune.rs). A pass that could run in GMEM or SYSMEM takes the mode given
+ * for its signature, or the emitter's own choice while it has none, and its GPU time goes to two slots of ts_va (always-on counter). */
+typedef struct NmPm4RpTuneChoice {
+    uint64_t sig;
+    uint32_t mode;        /* 0 SYSMEM, 1 GMEM */
+    uint32_t reserved;
+} NmPm4RpTuneChoice;
+typedef struct NmPm4RpTuneEntry {
+    uint64_t sig;
+    uint32_t mode;        /* the mode it ran in */
+    uint32_t start_slot;  /* UINT32_MAX: not timed */
+    uint32_t end_slot;
+    uint32_t reserved;
+} NmPm4RpTuneEntry;
+void nm_pm4_a740_rp_tune_arm(const NmPm4RpTuneChoice *choices, uint32_t count, uint64_t ts_va, uint32_t max_slots);
+uint32_t nm_pm4_a740_rp_tune_take(NmPm4RpTuneEntry *out, uint32_t max_entries);
 
 #ifdef __cplusplus
 }

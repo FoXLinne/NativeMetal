@@ -604,8 +604,8 @@ bool is_sysmem_pure_int_format(uint16_t fmt) {
     }
 }
 
-// A750 hardware generic clear (Mesa freedreno_devices.py:849 has_generic_clear = True,
-// tu_clear_blit.cc:4423 use_generic_clear_for_image_clear):
+// A7XX hardware generic clear (Mesa freedreno_devices.py:815 has_generic_clear = True,
+// tu_clear_blit.cc:4456 use_generic_clear_for_image_clear):
 // Uses BLIT_EVENT_CLEAR in CLEAR_MODE_SYSMEM (hardware UBWC fast-clear + concurrent MRT/DS
 // resolve group with zero post-clear WFI). Excludes RG8_* (r8g8_faulty_fast_clear_quirk),
 // RGB9E5 (which uses A2D R2D_INT32), and partial sub-rect clears whose extents are not
@@ -636,7 +636,7 @@ bool generic_clear_rect_aligned(const NmRenderPassAttachmentDesc &att,
     return true;
 }
 
-bool can_use_a750_generic_clear_color(const NmRenderPassAttachmentDesc &att,
+bool can_use_generic_clear_color(const NmRenderPassAttachmentDesc &att,
                                       uint32_t render_w, uint32_t render_h,
                                       uint32_t samples) {
     if (att.pixel_format == NM_FMT_NONE || att.pixel_format == NM_FMT_RGB9E5_FLOAT) {
@@ -1052,24 +1052,27 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
     NmEmitStatus init_st = writer.ensure_a740_3d_static_init();
     if (init_st != NM_EMIT_OK) return init_st;
 
-    // 1. Emit A2D clear for any attachment with NM_LOAD_ACTION_CLEAR that cannot use A750
+    // 1. Emit A2D clear for any attachment with NM_LOAD_ACTION_CLEAR that cannot use the
     //    hardware generic clear (BLIT_EVENT_CLEAR + CLEAR_MODE_SYSMEM, Mesa has_generic_clear).
-    //    On Adreno 750, eligible UBWC/TILED/64B-aligned color & depth/stencil clears execute
+    //    Eligible UBWC/TILED/64B-aligned color & depth/stencil clears execute
     //    inside RM6_DIRECT_RENDER as a single hardware resolve group (Step 2.5 below) with
     //    hardware UBWC fast-clear and zero post-clear WFI before 3D draws.
     static const bool sDisableA750GenericClear = []() {
         const char *e = getenv("NATIVE_METAL_DISABLE_A750_GENERIC_CLEAR");
         return e && e[0] != '\0' && e[0] != '0';
     }();
-    const bool use_a750_generic_clear = writer.is_a750() && !sDisableA750GenericClear;
+    // Mesa 7a43431e65fe moved has_generic_clear to a7xx_base (freedreno_devices.py:815), so it covers
+    // Adreno 740 and 750.
+    static const bool sA740GenericClear = nm_pm4_a740_feature_enabled("generic-clear") != 0;
+    const bool use_generic_clear = !sDisableA750GenericClear && (writer.is_a750() || (!writer.is_a725() && sA740GenericClear));
     bool color_uses_generic_clear[8] = {};
     bool gen_color_clear = false;
     const uint32_t eff_samples = pl.sample_count > 0u ? pl.sample_count : 1u;
     for (uint32_t i = 0; i < pl.color_count; ++i) {
         const auto &att = pl.colors[i];
         if (att.pixel_format != NM_FMT_NONE && att.load_action == NM_LOAD_ACTION_CLEAR &&
-            use_a750_generic_clear &&
-            can_use_a750_generic_clear_color(att, pl.render_width, pl.render_height, eff_samples)) {
+            use_generic_clear &&
+            can_use_generic_clear_color(att, pl.render_width, pl.render_height, eff_samples)) {
             color_uses_generic_clear[i] = true;
             gen_color_clear = true;
         }
@@ -1082,11 +1085,11 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
         !pl.has_depth_stencil ||
         generic_clear_rect_aligned(pl.depth_stencil, pl.render_width, pl.render_height, eff_samples);
     const bool z_uses_generic_clear =
-        will_z_clear && use_a750_generic_clear && ds_clear_rect_ok &&
+        will_z_clear && use_generic_clear && ds_clear_rect_ok &&
         (pl.depth_stencil.pixel_format == NM_FMT_DEPTH16_UNORM ||
          pl.depth_stencil.pixel_format == NM_FMT_DEPTH32_FLOAT ||
          pl.depth_stencil.pixel_format == NM_FMT_DEPTH32_FLOAT_STENCIL8);
-    const bool s_uses_generic_clear = will_s_clear && use_a750_generic_clear && ds_clear_rect_ok;
+    const bool s_uses_generic_clear = will_s_clear && use_generic_clear && ds_clear_rect_ok;
     const bool gen_ds_clear = z_uses_generic_clear || s_uses_generic_clear;
 
     static const bool sDisableSysmemClearClip = []() {
@@ -2314,8 +2317,8 @@ NmEmitStatus emit_render_pipeline_state_impl(IbWriter &writer, const NmRenderPip
         return NM_EMIT_ERR_INVALID_ALIGNMENT;
     }
     if (pl.vs_constlen_vec4s > 512u || pl.fs_constlen_vec4s > 512u ||
-        pl.vs_full_regs > 63u || pl.vs_half_regs > 63u || pl.vs_branchstack > NM_MAX_BRANCHSTACK_HW ||
-        pl.fs_full_regs > 63u || pl.fs_half_regs > 63u || pl.fs_branchstack > NM_MAX_BRANCHSTACK_HW ||
+        pl.vs_full_regs > 63u || pl.vs_half_regs > 63u || pl.vs_branchstack > 63u ||
+        pl.fs_full_regs > 63u || pl.fs_half_regs > 63u || pl.fs_branchstack > 63u ||
         pl.ps_sysval_regs > 255u || pl.num_nonpos_var > 127u ||
         pl.vpc_stride > 128u || pl.vs_out_count > 32u) {
         return NM_EMIT_ERR_INVALID_ARGUMENT;
@@ -2816,9 +2819,16 @@ NmEmitStatus emit_render_pipeline_state_impl(IbWriter &writer, const NmRenderPip
         .psizeloc = pl.psize_loc,
         .extrapos = 0,
     );
+    // Mesa QCTDD08049535_numnonposvar_alignment (tu_shader.cc:2805-2808, a7xx gen1/gen2 only):
+    // an odd number of varying vec4 slots must be padded by one vec4, otherwise varying storage
+    // is freed early and the FS can load garbage.
+    uint32_t num_nonpos_var = pl.num_nonpos_var;
+    if (!writer.is_a750() && ((((num_nonpos_var + 3u) / 4u) & 1u) != 0u)) {
+        num_nonpos_var += 4u;
+    }
     const auto vpc_ps = VPC_PS_CNTL(
         A7XX,
-        .numnonposvar = pl.num_nonpos_var,
+        .numnonposvar = num_nonpos_var,
         .primidloc = primid_loc,
         .varying = enable_varyings,
         .viewidloc = viewid_loc,
@@ -3312,7 +3322,7 @@ NmEmitStatus emit_render_pipeline_state_binning_impl(
         return NM_EMIT_ERR_INVALID_ALIGNMENT;
     }
     if (pl.vs_constlen_vec4s > 512u ||
-        pl.vs_full_regs > 63u || pl.vs_half_regs > 63u || pl.vs_branchstack > NM_MAX_BRANCHSTACK_HW ||
+        pl.vs_full_regs > 63u || pl.vs_half_regs > 63u || pl.vs_branchstack > 63u ||
         pl.vpc_stride > 128u || pl.vs_out_count > 32u) {
         return NM_EMIT_ERR_INVALID_ARGUMENT;
     }
@@ -4262,6 +4272,40 @@ NmEmitStatus emit_sysmem_lrz_clear_event_only(IbWriter &writer) {
     return writer.emit_pkt7(CP_EVENT_WRITE7, &w_clr, 1);
 }
 
+namespace {
+struct LrzLayout {
+    enum a6xx_depth_format format;
+    uint32_t pitch, layer_size, double_size;
+};
+
+// Whether an LRZ buffer of `bytes` serves this pass, and how it is laid out (fdl6_lrz_layout_init<A7XX>, fdl6_lrz_get_fc_size<A7XX>, one
+// sample, one layer).
+bool lrz_layout(const NmRenderPassBeginPayload &rp, uint32_t bytes, bool is_reuse, LrzLayout &out) {
+    const auto &ds = rp.depth_stencil;
+    if (!rp.has_depth_stencil || rp.sample_count > 1u || rp.reserved > 1u || ds.pixel_format == NM_FMT_STENCIL8) return false;
+    if (ds.load_action != (is_reuse ? NM_LOAD_ACTION_LOAD : NM_LOAD_ACTION_CLEAR)) return false;
+    out.format = map_depth_format(ds.pixel_format);
+    if (out.format == DEPTH6_NONE || rp.render_width == 0u || rp.render_height == 0u) return false;
+    const uint32_t blk_w = (rp.render_width + 7u) / 8u;
+    const uint32_t blk_h = (rp.render_height + 7u) / 8u;
+    const uint32_t fc_bytes = (((blk_w + 15u) / 16u) * ((blk_h + 3u) / 4u) + 7u) / 8u;
+    if (fc_bytes > 1024u) return false;
+    out.pitch = (blk_w + 31u) & ~31u;
+    const uint32_t height = (blk_h + 31u) & ~31u;
+    if (((height - 1u) >> 14u) != 0u) return false;
+    const uint64_t layer = static_cast<uint64_t>(out.pitch) * height * 2ULL;
+    if (layer * 2ULL + 0x1800ULL > bytes) return false;   // two buffers and sizeof(fd_lrzfc_layout<A7XX>)
+    out.layer_size = static_cast<uint32_t>(layer);
+    out.double_size = out.layer_size * 2u;
+    return true;
+}
+} // namespace
+
+bool lrz_supported(const NmRenderPassBeginPayload &rp, uint32_t lrz_bytes, bool is_reuse) {
+    LrzLayout layout{};
+    return lrz_layout(rp, lrz_bytes, is_reuse, layout);
+}
+
 NmEmitStatus emit_sysmem_lrz_begin(IbWriter &writer, uint64_t lrz_scratch_va,
                                    uint32_t lrz_scratch_bytes,
                                    const NmRenderPassBeginPayload &rp,
@@ -4270,56 +4314,16 @@ NmEmitStatus emit_sysmem_lrz_begin(IbWriter &writer, uint64_t lrz_scratch_va,
                                    uint32_t saved_clear_depth_bits,
                                    bool defer_lrz_clear_event) {
     lrz_out = NmSysmemLrzState{};
-    if (lrz_scratch_va == 0ULL || (lrz_scratch_va & 0xFFFu) != 0ULL || lrz_scratch_bytes < 0x2000u) {
-        return NM_EMIT_OK;
-    }
-    if (!rp.has_depth_stencil || (rp.sample_count > 1u) || (rp.reserved > 1u)) {
+    LrzLayout layout{};
+    if (lrz_scratch_va == 0ULL || (lrz_scratch_va & 0xFFFu) != 0ULL ||
+        !lrz_layout(rp, lrz_scratch_bytes, is_reuse, layout)) {
         return NM_EMIT_OK;
     }
     const auto &ds = rp.depth_stencil;
-    if (ds.pixel_format == NM_FMT_STENCIL8) {
-        return NM_EMIT_OK;
-    }
-    if (!is_reuse && ds.load_action != NM_LOAD_ACTION_CLEAR) {
-        return NM_EMIT_OK;
-    }
-    if (is_reuse && ds.load_action != NM_LOAD_ACTION_LOAD) {
-        return NM_EMIT_OK;
-    }
-    const enum a6xx_depth_format dfmt = map_depth_format(ds.pixel_format);
-    if (dfmt == DEPTH6_NONE) {
-        return NM_EMIT_OK;
-    }
-    const uint32_t w = rp.render_width;
-    const uint32_t h = rp.render_height;
-    if (w == 0u || h == 0u) {
-        return NM_EMIT_OK;
-    }
-    // A740 LRZ metadata is not useful for sub-16x16 mip views and the hardware path can
-    // hang while clearing the fast-clear state for those tiny depth surfaces.
-    if (w < 16u || h < 16u) {
-        return NM_EMIT_OK;
-    }
-    // Exact Mesa fdl6_lrz_layout_init<A7XX> & fdl6_lrz_get_fc_size<A7XX> (1x, 1 layer).
-    const uint32_t blk_w = (w + 7u) / 8u;
-    const uint32_t blk_h = (h + 7u) / 8u;
-    const uint32_t nbx = (blk_w + 15u) / 16u;
-    const uint32_t nby = (blk_h + 3u) / 4u;
-    const uint32_t lrz_fc_bytes = (nbx * nby + 7u) / 8u;
-    if (lrz_fc_bytes == 0u || lrz_fc_bytes > 1024u) {
-        return NM_EMIT_OK;
-    }
-    const uint32_t lrz_pitch = (blk_w + 31u) & ~31u;
-    const uint32_t lrz_height = (blk_h + 31u) & ~31u;
-    if (((lrz_height - 1u) >> 14u) != 0u) {
-        return NM_EMIT_OK;
-    }
-    const uint64_t lrz_layer_size = static_cast<uint64_t>(lrz_pitch) * lrz_height * 2ULL;
-    const uint64_t lrz_dbl_size = lrz_layer_size * 2ULL;
-    const uint64_t lrz_total_size = lrz_dbl_size + 0x1800ULL; // sizeof(fd_lrzfc_layout<A7XX>)
-    if (lrz_total_size > static_cast<uint64_t>(lrz_scratch_bytes)) {
-        return NM_EMIT_OK;
-    }
+    const enum a6xx_depth_format dfmt = layout.format;
+    const uint32_t lrz_pitch = layout.pitch;
+    const uint64_t lrz_layer_size = layout.layer_size;
+    const uint64_t lrz_dbl_size = layout.double_size;
 
     const uint64_t lrz_va = lrz_scratch_va;
     const uint64_t lrz_fc_va = lrz_scratch_va + lrz_dbl_size;
@@ -4516,7 +4520,10 @@ NmEmitStatus emit_sysmem_lrz_update_for_draw(IbWriter &writer, NmSysmemLrzState 
                 // Stencil test happens after LRZ is written, so if stencil could reject fragments
                 // we cannot write LRZ on this draw.
                 draw_disable_lrz_write = true;
-                if (sDisableLrzV126) {
+                // The binning pass writes LRZ for the whole render pass before any tile is drawn,
+                // so a later LRZ write may cull earlier draws that this one depends on
+                // (Mesa tu_lrz.cc:1488 "Stencil may kill fragments").
+                if (sDisableLrzV126 || lrz.is_gmem_binning) {
                     lrz.disable_write_for_rp = true;
                 }
             }
@@ -4532,12 +4539,10 @@ NmEmitStatus emit_sysmem_lrz_update_for_draw(IbWriter &writer, NmSysmemLrzState 
         }
 
         if (sDisableLrzV126 || lrz.is_gmem_binning) {
+            // Mesa tu_lrz.cc:1503-1537: a draw that reads the destination (blending, partial colour
+            // write or framebuffer fetch) and writes depth ends LRZ writes for the render pass.
             if (lrz.pipe_blend_reads_or_partial && z_write) {
-                if (lrz.is_gmem_binning) {
-                    draw_disable_lrz_write = true;
-                } else {
-                    lrz.disable_write_for_rp = true;
-                }
+                lrz.disable_write_for_rp = true;
             }
             if (lrz.pipe_all_color_writes_skipped && z_write) {
                 if (lrz.color_written_with_z_test) {

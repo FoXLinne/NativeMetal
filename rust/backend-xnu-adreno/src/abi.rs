@@ -47,6 +47,8 @@ pub mod method {
     pub const SUBMIT_MANIFEST: u32 = 19;
     pub const GET_SURFACE_GEN: u32 = 20;
     pub const SUBMIT_MANIFEST_FLEX: u32 = 21;
+    pub const MAP_COMPANION: u32 = 22;
+    pub const UNMAP_COMPANION: u32 = 23;
 }
 
 pub mod params_flags {
@@ -65,13 +67,18 @@ pub mod params_flags {
     /// and returns `Ok` iff kernel pmap verified every page is `owner_uncached` (WC/non-cacheable), else
     /// `kIOReturnUnsupported` (`0xe00002c7`) without mapping.
     pub const IMPORT_UNCACHED_PROBE: u32 = 256;
-    /// `BO_MAP` accepts `reserved = map_flag::AUTO_UNCACHED`: if imported BO is kernel-verified
-    /// `ownerUncached`, maps RW non-coherent (`wb=0, sh=2`) and sets bit 0 of `reply.iova`; else maps normally.
-    pub const IMPORT_AUTO_UNCACHED: u32 = 512;
+    /// Methods 19/21 return `kIOReturnAborted` (`0xe000_02eb` / `-536_870_165`) strictly on a
+    /// pre-submission scanout-protection / system-sleep display-cancel rejection (zero new GPU fence issued).
+    pub const SCANOUT_CANCEL_RETURN: u32 = 512;
     /// 2-bit DPU UBWC 4.0 direct-scanout mode (0=unset/off, 1=apps, 2=all) advertised via
     /// `NativeAdreno` IOKit `QUERY` so sandboxed iOS clients do not rely on custom `hw.*` sysctls.
     pub const DPU_UBWC_MODE_SHIFT: u32 = 10;
     pub const DPU_UBWC_MODE_MASK: u32 = 3;
+    /// `SET_METADATA` accepts explicit UBWC companion validity state tags (`"UBWP"` 36 B,
+    /// `"UBWR"` 12 B, `"UBWI"` 12 B, `"UBWQ"` 28 B) on the anchor handle (bit 12; bits 10..11 stay `DPU_UBWC_MODE`).
+    pub const UBWC_COMPANION_STATE: u32 = 4096;
+    /// Methods 22 and 23: the UBWC companion another process paired with a surface, mapped into the caller.
+    pub const MAP_COMPANION: u32 = 1 << 16;
 }
 
 pub mod manifest_flags {
@@ -115,8 +122,6 @@ pub mod map_perm {
 pub mod map_flag {
     /// `NativeAdrenoAbiBoMap::reserved` flag requiring kernel-verified `ownerUncached` (WC/NC) RW import.
     pub const REQUIRE_UNCACHED: u32 = 1;
-    /// `NativeAdrenoAbiBoMap::reserved` flag requesting single-trap auto-uncached mapping (bit 0 of reply.iova = uncached).
-    pub const AUTO_UNCACHED: u32 = 2;
 }
 
 #[repr(C)]
@@ -307,6 +312,30 @@ pub struct NativeAdrenoAbiSurfaceGenQuery {
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct NativeAdrenoAbiSurfaceGenReply {
     pub surface_gen: u64,
+}
+
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct NativeAdrenoAbiMapCompanion {
+    /// Page aligned address of the surface in the caller.
+    pub surface: u64,
+}
+
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct NativeAdrenoAbiMapCompanionReply {
+    pub address: u64,
+    pub bytes: u64,
+    pub pixel_offset: u32,
+    pub pixel_pitch: u32,
+    pub flag_pitch: u32,
+    pub reserved: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct NativeAdrenoAbiUnmapCompanion {
+    pub address: u64,
 }
 
 /// M4.9 R2-1: 64-byte seqlock cache-line record at offset 0 of the RO `STAT` shared status page.
@@ -574,6 +603,9 @@ unsafe impl AbiWirePod for NativeAdrenoAbiSubmitAccess {}
 unsafe impl AbiWirePod for NativeAdrenoAbiSubmitManifest {}
 unsafe impl AbiWirePod for NativeAdrenoAbiSubmitManifestFlexHdr {}
 unsafe impl AbiWirePod for NativeAdrenoAbiSurfaceGenQuery {}
+unsafe impl AbiWirePod for NativeAdrenoAbiMapCompanion {}
+unsafe impl AbiWirePod for NativeAdrenoAbiMapCompanionReply {}
+unsafe impl AbiWirePod for NativeAdrenoAbiUnmapCompanion {}
 unsafe impl AbiWirePod for NativeAdrenoAbiSurfaceGenReply {}
 unsafe impl AbiWirePod for NativeAdrenoSharedStatus {}
 unsafe impl AbiWirePod for NativeAdrenoAbiSubmitReply {}

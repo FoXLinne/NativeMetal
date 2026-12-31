@@ -22,8 +22,8 @@ extern "C" {
 
 #define NM_A740_BINDLESS_DESC_DWORDS         UINT32_C(16)
 #define NM_A740_BINDLESS_DESC_BYTES          UINT32_C(64)
-#define NM_A740_BINDLESS_SLOT_COUNT          UINT32_C(249)
-#define NM_A740_BINDLESS_TABLE_BYTES         UINT32_C(16384) /* 4 pages >= 249 * 64B (15,936B) */
+#define NM_A740_BINDLESS_SLOT_COUNT          UINT32_C(248)
+#define NM_A740_BINDLESS_TABLE_BYTES         UINT32_C(16384) /* 4 pages >= 248 * 64B (15,872B) */
 /* Stage 2 Wave B (#204/#206): Argument buffer fields map to desc_slot = 256 + B*32 + field_id. */
 #define NM_A740_SLOT_ARGBUF_BASE             UINT32_C(256)
 #define NM_A740_SLOT_ARGBUF_STRIDE           UINT32_C(32)
@@ -45,7 +45,6 @@ extern "C" {
 #define NM_A740_SLOT_ARGBUF_TP_MAX       UINT32_C(32)
 #define NM_A740_SLOT_MIP_WRITE_BASE      UINT32_C(232) /* Per-mip image-store descriptors (lod 0..15) */
 #define NM_A740_SLOT_MIP_WRITE_MAX       UINT32_C(16)
-#define NM_A740_SLOT_TEXTURE_PRESENCE    UINT32_C(248) /* Per-stage 128-bit direct texture presence UBO */
 
 enum NmA740TexType {
     NM_A740_TEX_1D       = 0,
@@ -60,7 +59,7 @@ enum NmA740TexType {
 enum NmA740TexFilter {
     NM_A740_FILTER_NEAREST = 0,
     NM_A740_FILTER_LINEAR  = 1,
-    NM_A740_FILTER_CUBIC   = 2,
+    NM_A740_FILTER_CUBIC   = 2, /* Catmull-Rom with the TPL1_BICUBIC_WEIGHTS_TABLE of the 3D init */
 };
 
 enum NmA740MipFilter {
@@ -165,10 +164,6 @@ NmEmitStatus nm_a740_pack_buffer_u8_descriptor(uint64_t gpu_va, uint64_t size_by
  * per Mesa tu_descriptor_set.cc:1170-1186, words 2..15 zeroed). */
 NmEmitStatus nm_a740_pack_ubo_descriptor(uint64_t gpu_va, uint64_t size_bytes,
                                          uint32_t out_dwords[16]);
-
-/* Pack the reserved descriptor and its 128-bit direct texture presence mask in one slot. */
-NmEmitStatus nm_a740_pack_texture_presence(uint64_t slot_va, uint64_t low, uint64_t high,
-                                           uint32_t out_dwords[16]);
 
 /* Compute exact A740 TILE6_LINEAR mipmap + array-layer layout (Mesa fd6_layout.c / fdl_pitch). */
 NmEmitStatus nm_a740_compute_linear_mip_layout(uint32_t width0, uint32_t height0,

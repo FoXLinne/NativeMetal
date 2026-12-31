@@ -3,6 +3,7 @@
 #include "air_to_nir/air_to_nir.hpp"
 #include "air_to_nir/bitcode_reader.hpp"
 #include "air_to_nir/mtlb_parser.hpp"
+#include "mtlb_index.hpp"
 #include "air_to_nir_internal.hpp"
 
 #include <algorithm>
@@ -35,6 +36,14 @@ bool preamble_consts_disabled() {
     return sDisabled;
 }
 
+// Mesa works around QCTDD11168486 (a draw loses its constants when ldc.k in an early preamble reaches c256, Mesa c6032750c902)
+// and keeps alias.tex out of predicated blocks (84f090168c2e): FD_QUIRK of newer versions, a recorded patch for older ones.
+#if defined(FD_HAS_EP_LDC_K_SYNC_QUIRK) || defined(FD_QUIRK)
+constexpr bool kA740ErrataFixed = true;
+#else
+constexpr bool kA740ErrataFixed = false;
+#endif
+
 bool early_preamble_disabled() {
     static const bool sDisabled = []() {
         const char *e = std::getenv("NM_AIR_DISABLE_EARLY_PREAMBLE");
@@ -46,9 +55,21 @@ bool early_preamble_disabled() {
 bool a740_early_preamble_enabled() {
     static const bool sEnabled = []() {
         const char *e = std::getenv("NM_AIR_A740_EARLY_PREAMBLE");
-        return e && e[0] != '\0' && e[0] != '0';
+        if (e && e[0] != '\0') return e[0] != '0';
+        return kA740ErrataFixed;
     }();
     return sEnabled;
+}
+
+// Turnip predicates short branches on every a7xx (ir3_compiler.c:321). Adreno 750 showed corruption and a
+// hang with it (v276), so there it stays opt-in.
+bool predication_enabled(uint32_t chip_id) {
+    static const int sOverride = []() {
+        const char *e = std::getenv("NM_AIR_ENABLE_PREDICATION");
+        return (e && e[0] != '\0') ? (e[0] != '0' ? 1 : 0) : -1;
+    }();
+    if (sOverride >= 0) return sOverride != 0;
+    return chip_id == NM_AIR_CHIP_ADRENO_740 && kA740ErrataFixed;
 }
 
 bool a740_preamble_consts_enabled() {
@@ -76,14 +97,15 @@ constexpr const char *kRevisionV34AliasRtNoPre =
 constexpr const char *kRevisionV34NoAliasRtNoPre =
     "air-to-nir-v34t2c-a750r3-up67-noaliasrt-nopreimm+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
 
+// Appended to nm_air_compiler_source_tag(), which carries the version.
 constexpr const char *kRevisionAliasRtPre =
-    "air-to-nir-v39-a750r3-up67-aliasrt-preimm-ldga-ldgk-ubo19-earlypre-t2clamp-ibf32-mipw+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
+    "-a750r3-up67-aliasrt-preimm-ldga-ldgk-ubo19-earlypre-t2clamp-ibf32-mipw+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
 constexpr const char *kRevisionNoAliasRtPre =
-    "air-to-nir-v39-a750r3-up67-noaliasrt-preimm-ldga-ldgk-ubo19-earlypre-t2clamp-ibf32-mipw+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
+    "-a750r3-up67-noaliasrt-preimm-ldga-ldgk-ubo19-earlypre-t2clamp-ibf32-mipw+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
 constexpr const char *kRevisionAliasRtNoPre =
-    "air-to-nir-v39-a750r3-up67-aliasrt-nopreimm-ldga-ldgk-ubo19-earlypre-t2clamp-ibf32-mipw+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
+    "-a750r3-up67-aliasrt-nopreimm-ldga-ldgk-ubo19-earlypre-t2clamp-ibf32-mipw+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
 constexpr const char *kRevisionNoAliasRtNoPre =
-    "air-to-nir-v39-a750r3-up67-noaliasrt-nopreimm-ldga-ldgk-ubo19-earlypre-t2clamp-ibf32-mipw+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
+    "-a750r3-up67-noaliasrt-nopreimm-ldga-ldgk-ubo19-earlypre-t2clamp-ibf32-mipw+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
 
 char *dup_string(const std::string &s, size_t *out_len = nullptr) {
     if (s.empty()) {
@@ -296,9 +318,9 @@ NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compile
         ctx->dev_info.props.has_early_preamble = false;
     } else if (chip_id == NM_AIR_CHIP_ADRENO_740 &&
                (!a740_early_preamble_enabled() || early_preamble_disabled())) {
-        // On Adreno 740 (a7xx_gen2), keep standard wave-0 preambles (`has_early_preamble = false`)
-        // unless opted in via NM_AIR_A740_EARLY_PREAMBLE=1 (HW-VSC culled draws trigger the A740
-        // early-preamble HW erratum). Both dev_info and dev_info_gfx inherit this setting.
+        // Turnip uses early preambles on Adreno 740 (freedreno_devices.py:803). They need the
+        // QCTDD11168486 workaround; NM_AIR_A740_EARLY_PREAMBLE=0/1 overrides. Both dev_info and
+        // dev_info_gfx inherit this setting.
         ctx->dev_info.props.has_early_preamble = false;
     }
     ctx->dev_info_gfx = ctx->dev_info;
@@ -393,11 +415,7 @@ NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compile
                 ctx->ir3_nosalu->delay_slots.cat3_src2_read = 0;
             }
         }
-        // Keep hardware predt/predf predication disabled by default on A750 (v276 verified
-        // 0% FPS gain on 3DMark WLE/SNL plus top-half white corruption & hang on SNL); allow
-        // opt-in testing via NM_AIR_ENABLE_PREDICATION=1.
-        const char *en_pred = std::getenv("NM_AIR_ENABLE_PREDICATION");
-        if (!en_pred || en_pred[0] == '\0' || en_pred[0] == '0') {
+        if (!predication_enabled(chip_id)) {
             ctx->ir3->has_predication = false;
             ctx->ir3_safe->has_predication = false;
             if (ctx->ir3_gfx) ctx->ir3_gfx->has_predication = false;
@@ -442,12 +460,25 @@ void nm_air_compiler_destroy(NmAirCompiler *compiler) {
     std::free(compiler);
 }
 
+void nm_air_set_retry_instruction_limit(uint32_t instructions) {
+    nm::air::set_retry_instruction_limit(instructions);
+}
+
 int nm_air_compiler_has_mesa_backend(const NmAirCompiler *compiler) {
     if (!compiler) return 0;
 #ifdef NM_AIR_HAS_MESA
     return compiler->ir3 != nullptr ? 1 : 0;
 #else
     return 0;
+#endif
+}
+
+const char *nm_air_compiler_source_tag(void) {
+#define NM_AIR_VERSION "air-to-nir-v128" // raise it with every change of the generated code
+#ifdef NM_AIR_BUILD_ID
+    return NM_AIR_VERSION "-b" NM_AIR_BUILD_ID;
+#else
+    return NM_AIR_VERSION;
 #endif
 }
 
@@ -617,13 +648,17 @@ const char *nm_air_compiler_revision(void) {
             return e && e[0] != '\0' && e[0] != '0';
         };
         // Keep default revision tag compact (< 180 bytes) so air_cache files stay well under limits.
-        // v128: extend UBO compute specialization reflection to constant-step small loop bounds
-        // (e.g. descriptor_size, conv diameter, depthwise/pooling kernel_width & kernel_height).
-        // v129: compute LICM for dominating read-only buffer loads + split heavy shared vec4 loads.
-        // v130: promote uniform dynamic-offset read-only compute SSBOs to UBO (ldc.u).
-        std::string tag = "air-to-nir-v146-wordarray-align-tp248-a725-tpcap" + std::to_string(fstpcap) +
+        // v123: bump past both upstream PR#137 (v122) and local v536 (v122) so unified upstream
+        // + Mesa ir3 passes (dedup-preamble, fuse-reduce, opt-hoist-simplify-imul) never collide
+        // with pre-merge disk caches.
+        std::string tag = std::string(nm_air_compiler_source_tag()) + "-tpcap" + std::to_string(fstpcap) +
                           "-w128r" + std::to_string(w128_cap) + "mw" + std::to_string(w128_minw) +
                           "w4i" + std::to_string(w128_w4i);
+        if (env_off("NM_IR3_DEDUP_PREAMBLE")) tag += "-nodeduppre";
+        if (env_off("NM_IR3_FUSE_REDUCE_CLUSTERS")) tag += "-nofusered";
+        if (env_off("NM_IR3_OPT_IMUL_HOIST")) tag += "-noimulopt";
+        if (env_off("NM_IR3_HOIST_MUL")) tag += "-nohoistmul";
+        if (env_off("NM_IR3_SIMPLIFY_CONST_MUL")) tag += "-nosimpcmul";
         if (force_fine_deriv) tag += "-finederiv";
         if (no_par_imgblk) tag += "-noparimgblk";
         if (no_shfl_deriv) tag += "-noshflderiv";
@@ -634,13 +669,11 @@ const char *nm_air_compiler_revision(void) {
         if (env_off("NM_AIR_ADDR_IMUL24")) tag += "-noimul24";
         if (env_off("NM_AIR_SINK_LOOP_SFU")) tag += "-nosinksfu";
         if (env_off("NM_AIR_UBO_DIV_SPEC")) tag += "-noubodiv";
-        if (env_off("NM_AIR_UBO_LOOP_SPEC")) tag += "-nouboloop";
-        if (env_off("NM_AIR_CS_SIMD32")) tag += "-nosimd32";
         if (env_off("NM_AIR_PROMOTE_RO_SSBO_TO_UBO")) tag += "-noroubo";
         if (env_off("NM_AIR_SMALL_TPG_SINGLE")) tag += "-nosmtpg";
         if (env_off("NM_AIR_CS_SINGLE_LOW_OCC")) tag += "-nolowocc";
         if (env_on("NM_AIR_RO_GLOBAL_PER_SLOT")) tag += "-rogl";
-        if (env_off("NM_AIR_RO_SSBO_ISAM")) tag += "-noroisam";
+        if (env_on("NM_AIR_RO_SSBO_ISAM")) tag += "-roisam";
         if (no_w8occ) tag += "-now8occ";
         if (no_txfinc) tag += "-notxfinc";
         if (no_f16div) tag += "-nof16div";
@@ -700,10 +733,9 @@ const char *nm_air_compiler_revision(void) {
         if (early_preamble_disabled()) tag += "-noep";
         if (a740_early_preamble_enabled() && !early_preamble_disabled()) tag += "-a740ep";
         if (a740_preamble_consts_enabled() && !no_pre) tag += "-a740pre";
-        const char *gopt = std::getenv("NM_AIR_PREAMBLE_GLOBAL_OPT");
-        if (gopt && gopt[0] == '1' && gopt[1] == '\0') tag += "-ldgpre";
-        const size_t pos = base.find("-a750r3");
-        return (pos != std::string::npos) ? (tag + base.substr(pos)) : (tag + "-" + base);
+        if (predication_enabled(NM_AIR_CHIP_ADRENO_740)) tag += "-a740pred";
+        if (predication_enabled(NM_AIR_CHIP_ADRENO_750)) tag += "-a750pred";
+        return tag + base;
     }();
     return sRev.c_str();
 }
@@ -787,6 +819,36 @@ void nm_air_metallib_free_functions(NmAirFunctionDesc *funcs) {
     std::free(funcs);
 }
 
+NmAirMtlbIndex *nm_air_mtlb_index_create(const uint8_t *metallib_bytes, size_t metallib_size) {
+    std::unique_ptr<NmAirMtlbIndex> owned;
+    if (!metallib_bytes || metallib_size == 0) return nullptr;
+    (void)nm::air::resolve_mtlb_index(nullptr, metallib_bytes, metallib_size, owned);
+    return owned.release();
+}
+
+void nm_air_mtlb_index_destroy(NmAirMtlbIndex *index) { delete index; }
+
+static NmAirStatus list_function_constants(const uint8_t *bc_ptr, size_t bc_size,
+                                           NmAirFuncConstInfo **out_fcs, uint32_t *out_count);
+
+NmAirStatus nm_air_mtlb_index_list_function_constants(const NmAirMtlbIndex *index,
+                                                      const char *function_name,
+                                                      NmAirFuncConstInfo **out_fcs,
+                                                      uint32_t *out_count) {
+    if (!index || !out_fcs || !out_count) return NM_AIR_ERR_INVALID_ARGUMENT;
+    *out_fcs = nullptr;
+    *out_count = 0;
+    const nm::air::MtlbFunctionEntry *fe = nullptr;
+    if (function_name && function_name[0] != '\0') {
+        fe = index->find(function_name);
+    } else if (index->arc.functions.size() == 1) {
+        fe = &index->arc.functions[0];
+    }
+    if (!fe) return NM_AIR_ERR_FUNCTION_NOT_FOUND;
+    if (!fe->has_bitcode || !fe->bitcode_ptr || fe->bitcode_size == 0) return NM_AIR_ERR_INVALID_BITCODE;
+    return list_function_constants(fe->bitcode_ptr, fe->bitcode_size, out_fcs, out_count);
+}
+
 NmAirStatus nm_air_metallib_list_function_constants(const uint8_t *metallib_bytes,
                                                     size_t metallib_size,
                                                     const char *function_name,
@@ -798,28 +860,22 @@ NmAirStatus nm_air_metallib_list_function_constants(const uint8_t *metallib_byte
     *out_fcs = nullptr;
     *out_count = 0;
 
+    std::unique_ptr<NmAirMtlbIndex> owned;
+    if (const NmAirMtlbIndex *index = nm::air::resolve_mtlb_index(nullptr, metallib_bytes, metallib_size, owned)) {
+        return nm_air_mtlb_index_list_function_constants(index, function_name, out_fcs, out_count);
+    }
     const uint8_t *bc_ptr = nullptr;
     size_t bc_size = 0;
-    nm::air::MtlbArchive arc;
     std::string err;
-
-    if (nm::air::parse_mtlb(metallib_bytes, metallib_size, false, arc, err)) {
-        const nm::air::MtlbFunctionEntry *fe = nullptr;
-        if (function_name && function_name[0] != '\0') {
-            fe = arc.find_function(function_name);
-        } else if (arc.functions.size() == 1) {
-            fe = &arc.functions[0];
-        }
-        if (!fe) return NM_AIR_ERR_FUNCTION_NOT_FOUND;
-        if (!fe->has_bitcode || !fe->bitcode_ptr || fe->bitcode_size == 0) {
-            return NM_AIR_ERR_INVALID_BITCODE;
-        }
-        bc_ptr = fe->bitcode_ptr;
-        bc_size = fe->bitcode_size;
-    } else if (!nm::air::unwrap_bitcode(metallib_bytes, metallib_size, bc_ptr, bc_size, err)) {
+    if (!nm::air::unwrap_bitcode(metallib_bytes, metallib_size, bc_ptr, bc_size, err)) {
         return NM_AIR_ERR_INVALID_MTLB;
     }
+    return list_function_constants(bc_ptr, bc_size, out_fcs, out_count);
+}
 
+static NmAirStatus list_function_constants(const uint8_t *bc_ptr, size_t bc_size,
+                                           NmAirFuncConstInfo **out_fcs, uint32_t *out_count) {
+    std::string err;
     struct FcListCache {
         std::mutex mu;
         std::unordered_map<std::string, std::vector<NmAirFuncConstInfo>> map;
@@ -828,10 +884,9 @@ NmAirStatus nm_air_metallib_list_function_constants(const uint8_t *metallib_byte
     uint8_t bc_digest[32]{};
     nm::air::sha256_bytes(bc_ptr, bc_size, bc_digest);
     std::string fc_key;
-    fc_key.reserve(32u + sizeof(size_t) + 64u);
+    fc_key.reserve(32u + sizeof(size_t));
     fc_key.append(reinterpret_cast<const char *>(bc_digest), 32u);
     fc_key.append(reinterpret_cast<const char *>(&bc_size), sizeof(bc_size));
-    if (function_name) fc_key.append(function_name);
     {
         std::lock_guard<std::mutex> lk(fc_cache.mu);
         auto it = fc_cache.map.find(fc_key);
@@ -2708,8 +2763,18 @@ NmAirStatus nm_air_compile(NmAirCompiler *compiler,
         return NM_AIR_ERR_OUT_OF_MEMORY;
     }
 
-    if (!req->global_addr_buffer_mask && !req->ubo_spec_count)
-        maybe_log_fc_harvest(req, arc, target_fn);
+    if (std::getenv("NM_AIR_HARVEST_FC_LOG") && req->metallib_bytes && req->metallib_size > 0 &&
+        !lopts.binning_pass && req->global_addr_buffer_mask == 0u && req->ubo_spec_count == 0u) {
+        std::unique_ptr<NmAirMtlbIndex> owned;
+        const NmAirMtlbIndex *index =
+            nm::air::resolve_mtlb_index(req->metallib_index, req->metallib_bytes, req->metallib_size, owned);
+        if (index) {
+            const bool named = req->function_name && req->function_name[0] != '\0';
+            maybe_log_fc_harvest(req, index->arc,
+                                 named ? req->function_name
+                                       : (index->arc.functions.size() == 1 ? index->arc.functions[0].name : ""));
+        }
+    }
     return NM_AIR_OK;
 }
 
@@ -3028,12 +3093,11 @@ NmAirStatus nm_air_link_vs_fs(const NmAirReflection *vs,
     return NM_AIR_OK;
 }
 
-static NmAirStatus compile_ycbcr_csc_common(NmAirCompiler *compiler,
-                                            uint32_t matrix,
-                                            int full_range,
-                                            int is_p010,
-                                            bool separate_planes,
-                                            NmAirCompiledShader *out_shader) {
+NmAirStatus nm_air_compile_ycbcr_csc_cs(NmAirCompiler *compiler,
+                                        uint32_t matrix,
+                                        int full_range,
+                                        int is_p010,
+                                        NmAirCompiledShader *out_shader) {
     if (!compiler || !out_shader) return NM_AIR_ERR_INVALID_ARGUMENT;
     std::memset(out_shader, 0, sizeof(*out_shader));
 #ifdef NM_AIR_HAS_MESA
@@ -3042,7 +3106,7 @@ static NmAirStatus compile_ycbcr_csc_common(NmAirCompiler *compiler,
     void *ir3_handle = nullptr;
 #endif
     nm::air::LoweringResult res = nm::air::compile_ycbcr_csc_cs(
-        ir3_handle, compiler->chip_id, matrix, full_range != 0, is_p010 != 0, separate_planes);
+        ir3_handle, compiler->chip_id, matrix, full_range != 0, is_p010 != 0);
     if (res.status != NM_AIR_OK) {
         out_shader->error_detail_utf8 = dup_string(res.error_detail);
         return res.status;
@@ -3056,57 +3120,6 @@ static NmAirStatus compile_ycbcr_csc_common(NmAirCompiler *compiler,
     std::memcpy(out_shader->ir3_bytes, res.ir3_bytes.data(), res.ir3_bytes.size());
     out_shader->ir3_byte_count = res.ir3_bytes.size();
 
-    bool oom = false;
-    out_shader->reflection = res.reflection;
-    out_shader->reflection.imm_words = dup_vec(res.imm_words, &out_shader->reflection.imm_word_count, oom);
-    if (oom) {
-        nm_air_shader_free(out_shader);
-        out_shader->error_detail_utf8 = dup_string("out of memory duplicating shader reflection tables");
-        return NM_AIR_ERR_OUT_OF_MEMORY;
-    }
-    return NM_AIR_OK;
-}
-
-NmAirStatus nm_air_compile_ycbcr_csc_cs(NmAirCompiler *compiler,
-                                        uint32_t matrix,
-                                        int full_range,
-                                        int is_p010,
-                                        NmAirCompiledShader *out_shader) {
-    return compile_ycbcr_csc_common(compiler, matrix, full_range, is_p010, false, out_shader);
-}
-
-NmAirStatus nm_air_compile_ycbcr_separate_csc_cs(NmAirCompiler *compiler,
-                                                 uint32_t matrix,
-                                                 int full_range,
-                                                 int is_p010,
-                                                 NmAirCompiledShader *out_shader) {
-    return compile_ycbcr_csc_common(compiler, matrix, full_range, is_p010, true, out_shader);
-}
-
-NmAirStatus nm_air_compile_xr10_csc_cs(NmAirCompiler *compiler,
-                                       int is_64bit,
-                                       int apply_srgb_decode,
-                                       NmAirCompiledShader *out_shader) {
-    if (!compiler || !out_shader) return NM_AIR_ERR_INVALID_ARGUMENT;
-    std::memset(out_shader, 0, sizeof(*out_shader));
-#ifdef NM_AIR_HAS_MESA
-    void *ir3_handle = compiler->ir3;
-#else
-    void *ir3_handle = nullptr;
-#endif
-    nm::air::LoweringResult res = nm::air::compile_xr10_csc_cs(
-        ir3_handle, compiler->chip_id, is_64bit != 0, apply_srgb_decode != 0);
-    if (res.status != NM_AIR_OK) {
-        out_shader->error_detail_utf8 = dup_string(res.error_detail);
-        return res.status;
-    }
-    out_shader->ir3_bytes = static_cast<uint8_t *>(std::malloc(res.ir3_bytes.size()));
-    if (!out_shader->ir3_bytes) {
-        out_shader->error_detail_utf8 = dup_string("out of memory allocating IR3 binary buffer");
-        return NM_AIR_ERR_OUT_OF_MEMORY;
-    }
-    std::memcpy(out_shader->ir3_bytes, res.ir3_bytes.data(), res.ir3_bytes.size());
-    out_shader->ir3_byte_count = res.ir3_bytes.size();
     bool oom = false;
     out_shader->reflection = res.reflection;
     out_shader->reflection.imm_words = dup_vec(res.imm_words, &out_shader->reflection.imm_word_count, oom);

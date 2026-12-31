@@ -47,7 +47,9 @@ NmAirCacheStatus nm_air_cache_load(const char *cache_dir,
                                    const NmAirCacheKey *key,
                                    NmAirCompiledShader *out_shader);
 
-/* Load with explicit layout control: metal_sandbox_naming != 0 uses flat functions<u64>.data. */
+/* Load with explicit layout control: metal_sandbox_naming != 0 reads flat
+ * `<cache_dir>/functions<u64>.data` (matching Seatbelt `functions[0-9]*\.data(\.tmp)?$`);
+ * metal_sandbox_naming == 0 reads sharded `<cache_dir>/<h01>/<h23>/<hex>.nmir3`. */
 NmAirCacheStatus nm_air_cache_load_ex(const char *cache_dir,
                                       uint32_t chip_id,
                                       const NmAirCacheKey *key,
@@ -71,34 +73,19 @@ NmAirCacheStatus nm_air_cache_load_pack_ex(const char *pack_path,
                                            NmAirCompiledShader *out_shader);
 
 /* Atomically persist a compiled IR3 shader + reflection to `<cache_dir>/<h01>/<h23>/<hex>.nmir3`
- * (or flat functions<u64>.data inside Metal sandboxes) via temp file + fsync + atomic rename. */
+ * (or flat `<cache_dir>/functions<u64>.data` when cache_dir contains `/com.apple.metal/` or
+ * `/com.apple.metalfe/`) via atomic temp file + fsync + POSIX rename. */
 NmAirCacheStatus nm_air_cache_store(const char *cache_dir,
                                     const NmAirCacheKey *key,
                                     const NmAirCompiledShader *shader);
 
-/* Store with explicit layout control: metal_sandbox_naming != 0 uses flat functions<u64>.data(.tmp). */
+/* Atomically persist with explicit layout control: metal_sandbox_naming != 0 writes flat
+ * `<cache_dir>/functions<u64>.data` via `.data.tmp` + fsync + rename (zero subdirs / chmod);
+ * metal_sandbox_naming == 0 writes sharded `<cache_dir>/<h01>/<h23>/<hex>.nmir3`. */
 NmAirCacheStatus nm_air_cache_store_ex(const char *cache_dir,
                                        const NmAirCacheKey *key,
                                        int metal_sandbox_naming,
                                        const NmAirCompiledShader *shader);
-
-/* Serialize a compiled IR3 shader + full hardware reflection into a self-authenticating in-memory
- * NMAC blob (128-byte header + SHA-256 + chip_id + compiler ABI/revision + IR3 + reflection).
- * On NM_AIR_CACHE_STORED, caller owns *out_bytes and frees it with nm_air_cache_free_blob(). */
-NmAirCacheStatus nm_air_cache_encode_blob(const NmAirCacheKey *key,
-                                          const NmAirCompiledShader *shader,
-                                          uint8_t **out_bytes,
-                                          size_t *out_size);
-void             nm_air_cache_free_blob(uint8_t *bytes);
-
-/* Decode and SHA-256-validate an in-memory NMAC blob (e.g. embedded in a Metal MTLBinaryArchive).
- * Strictly verifies magic, format version, CABI version, chip_id, key, compiler revision, and SHA-256.
- * On NM_AIR_CACHE_HIT, caller owns out_shader and frees it with nm_air_shader_free(). */
-NmAirCacheStatus nm_air_cache_decode_blob(const uint8_t *raw_data,
-                                          size_t raw_size,
-                                          uint32_t chip_id,
-                                          const NmAirCacheKey *key,
-                                          NmAirCompiledShader *out_shader);
 
 /* Convenience helper: check cache_dir first (unless NM_AIR_FLAG_CAPTURE_DISASM or
  * NM_AIR_FLAG_CAPTURE_NIR is set), compile via nm_air_compile() on miss, and atomically store

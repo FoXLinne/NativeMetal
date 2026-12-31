@@ -91,14 +91,10 @@ enum NmAirReflectionFlags {
     NM_AIR_REFL_FS_NO_SIDE_EFFECTS = 1u << 23, /* FS has no memory/UAV writes (!writes_memory) */
     NM_AIR_REFL_FS_EMPTY           = 1u << 24, /* FS is empty (no outputs/prefetch/side/DS effects) */
     NM_AIR_REFL_CS_WRITES_3D_IMAGE = 1u << 25, /* CS writes 3D/array image (Mesa 38c71656 Z-first opt) */
-    NM_AIR_REFL_USES_SIMDGROUP_MATRIX = 1u << 26, /* Compute kernel sees virtual 32-lane simdgroups (any subgroup op) */
+    NM_AIR_REFL_USES_SIMDGROUP_MATRIX = 1u << 26, /* Uses simdgroup_matrix_8x8 / async_copy (virtual 32-lane simdgroup) */
     NM_AIR_REFL_CS_WGS_IDIV        = 1u << 27, /* Compute divides by workgroup_size */
     NM_AIR_REFL_CS_WGS_LOOP        = 1u << 28, /* Compute loop step/bound depends on workgroup_size */
-    NM_AIR_REFL_TEXTURE_PRESENCE   = 1u << 29, /* Reads the per-stage directly bound texture mask */
 };
-
-#define NM_AIR_TEXTURE_PRESENCE_UBO_SLOT UINT32_C(248)
-#define NM_AIR_MAX_BRANCHSTACK           UINT32_C(64)
 
 typedef enum NmAirBindingKind {
     NM_AIR_BIND_BUFFER_DEVICE      = 1,
@@ -150,6 +146,11 @@ typedef struct NmAirFuncConstValue {
     uint8_t  data[32];
 } NmAirFuncConstValue;
 
+/* Parsed directory of one MTLB: function names, bitcode ranges and content digests. Create it once per
+ * metallib buffer; it is immutable and may be used from any thread. The buffer must outlive every call
+ * that receives the index. */
+typedef struct NmAirMtlbIndex NmAirMtlbIndex;
+
 typedef struct NmAirLinkedFunction {
     /* Symbol referenced by caller (e.g. "custom_blend" or "custom_blend.MTL_VISIBLE_FN_REF"). */
     const char    *symbol_name;
@@ -164,6 +165,8 @@ typedef struct NmAirLinkedFunction {
     /* Optional per-linked-function Metal function constants (zero-init safe). */
     const NmAirFuncConstValue *func_constants;
     uint32_t                   func_constant_count;
+    /* Optional index of metallib_bytes; ignored unless it was created from that exact buffer. */
+    const NmAirMtlbIndex      *metallib_index;
 } NmAirLinkedFunction;
 
 typedef struct NmAirVisibleFunctionTable {
@@ -231,6 +234,9 @@ typedef struct NmAirCompileRequest {
     uint32_t                         ubo_spec_slots[NM_AIR_MAX_UBO_DIV_SPECS];
     uint32_t                         ubo_spec_offsets[NM_AIR_MAX_UBO_DIV_SPECS];
     uint32_t                         ubo_spec_values[NM_AIR_MAX_UBO_DIV_SPECS];
+
+    /* Optional index of metallib_bytes; ignored unless it was created from that exact buffer. */
+    const NmAirMtlbIndex            *metallib_index;
 } NmAirCompileRequest;
 
 /* Deterministic A740 bindless descriptor slot map (desc_set = 0 / 1):
@@ -445,11 +451,10 @@ typedef struct NmAirReflection {
     uint32_t            vs_clip_dist1_regid;         /* VARYING_SLOT_CLIP_DIST1 output regid (0xFC if unused) */
     uint32_t            vs_clip_mask;                /* 8-bit clip distance write mask (bits 0..7) */
 
-    /* Reflected constant-offset 32-bit UBO scalar slots used as integer divisors or small loop bounds (CS only). */
+    /* Reflected constant-offset 32-bit UBO scalar slots used as integer divisors (CS only). */
     uint32_t            idiv_ubo_count;
     uint32_t            idiv_ubo_slots[NM_AIR_MAX_UBO_DIV_SPECS];
     uint32_t            idiv_ubo_offsets[NM_AIR_MAX_UBO_DIV_SPECS];
-    uint32_t            idiv_ubo_loop_mask; /* Bit i set => slot i is loop-bound-only (runtime cap <= 512) */
 } NmAirReflection;
 
 typedef struct NmAirCompiledShader {
@@ -477,6 +482,14 @@ typedef struct NmAirFunctionDesc {
 NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compiler);
 void        nm_air_compiler_destroy(NmAirCompiler *compiler);
 int         nm_air_compiler_has_mesa_backend(const NmAirCompiler *compiler);
+/* Process-wide. The compiler compiles variants of each shader and keeps the best one; above this number of instructions
+ * it keeps the first. The default has no limit. The limit is not part of cache keys: both results are correct. */
+void        nm_air_set_retry_instruction_limit(uint32_t instructions);
+/* Identifies the compiler sources without the environment switches that nm_air_compiler_revision adds.
+ * Builds define NM_AIR_BUILD_ID as a digest of the air-to-nir sources, the Mesa commit and its patches, so
+ * that every cache key changes with any of them. */
+const char *nm_air_compiler_source_tag(void);
+
 const char *nm_air_compiler_revision(void);
 
 NmAirStatus nm_air_metallib_list_functions(const uint8_t *metallib_bytes,
@@ -488,6 +501,15 @@ void        nm_air_metallib_free_functions(NmAirFunctionDesc *funcs);
 
 /* Fast metadata-only query of a function's !air.function_constants (index, name, encoded scalar/vector
  * type via NM_AIR_FC_MAKE_TYPE, required). Accepts MTLB/FAT-MTLB or raw/wrapped AIR bitcode. */
+/* Returns NULL when the buffer holds no readable MTLB. */
+NmAirMtlbIndex *nm_air_mtlb_index_create(const uint8_t *metallib_bytes, size_t metallib_size);
+void nm_air_mtlb_index_destroy(NmAirMtlbIndex *index);
+
+/* As nm_air_metallib_list_function_constants, without parsing the MTLB again. */
+NmAirStatus nm_air_mtlb_index_list_function_constants(const NmAirMtlbIndex *index,
+                                                      const char *function_name,
+                                                      NmAirFuncConstInfo **out_fcs,
+                                                      uint32_t *out_count);
 NmAirStatus nm_air_metallib_list_function_constants(const uint8_t *metallib_bytes,
                                                     size_t metallib_size,
                                                     const char *function_name,
@@ -640,9 +662,9 @@ typedef enum NmAirYCbCrMatrix {
 } NmAirYCbCrMatrix;
 
 /* Build and compile a pure-GPU Turnip-standard YCbCr (2-plane NV12/P010) -> BGRA8Unorm
- * compute CSC shader directly via nir_builder + ir3_compile_shader_nir.
+ * compute CSC shader directly via nir_builder + ir3_compile_shader_nir (zero AIR/MTLCompiler).
  * Bindless desc_set=0 layout:
- *   slot 0: 2-plane FMT6_R8_G8B8_2PLANE_420_UNORM or FMT6_P010 texture
+ *   slot 0: 2-plane FMT6_R8_G8B8_2PLANE_420_UNORM or FMT6_P010 texture (fd6_view.cc swiz {Z,X,Y,W})
  *   slot 1: linear CLAMP_TO_EDGE sampler (chroma_linear=1)
  *   slot 2: destination BGRA8Unorm SSBO (FMT6_16_UINT)
  *   slot 3: params UBO { uint32_t width, height, dst_stride_bytes, 0 }
@@ -652,31 +674,6 @@ NmAirStatus nm_air_compile_ycbcr_csc_cs(NmAirCompiler *compiler,
                                         int full_range,
                                         int is_p010,
                                         NmAirCompiledShader *out_shader);
-
-/* Build and compile a pure-GPU Turnip-standard separate-plane YCbCr (4:4:4 / 4:2:2 / 4:2:0)
- * -> BGRA8Unorm compute CSC shader.
- * Bindless desc_set=0 layout:
- *   slot 0: plane 0 luma texture (R8_UNORM or R16_UNORM)
- *   slot 1: linear CLAMP_TO_EDGE sampler (chroma_linear=0)
- *   slot 2: destination BGRA8Unorm SSBO (FMT6_16_UINT)
- *   slot 3: params UBO { uint32_t width, height, dst_stride_bytes, 0 }
- *   slot 4: plane 1 chroma texture (RG8_UNORM or RG16_UNORM) */
-NmAirStatus nm_air_compile_ycbcr_separate_csc_cs(NmAirCompiler *compiler,
-                                                 uint32_t matrix,
-                                                 int full_range,
-                                                 int is_p010,
-                                                 NmAirCompiledShader *out_shader);
-
-/* Build and compile a pure-GPU XR10 ('w30r' / 'b3a8' plane 0 / BGRA10_XR) -> RGBA16Float
- * compute conversion shader using Apple's exact (raw - 384) / 510 formula.
- * Bindless desc_set=0 layout:
- *   slot 0: raw source SSBO (FMT6_16_UINT)
- *   slot 1: destination RGBA16Float SSBO (FMT6_16_UINT)
- *   slot 2: params UBO { uint32_t width, height, src_stride_bytes, dst_stride_bytes } */
-NmAirStatus nm_air_compile_xr10_csc_cs(NmAirCompiler *compiler,
-                                       int is_64bit,
-                                       int apply_srgb_decode,
-                                       NmAirCompiledShader *out_shader);
 
 #ifdef __cplusplus
 }

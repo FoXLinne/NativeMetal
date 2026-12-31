@@ -603,12 +603,24 @@ void format_default_swizzle(uint16_t fmt, enum a6xx_tex_swiz base[4]) {
     // Adreno TPL1 natively fills missing G/B channels with 0 on in-bounds R*/RG* fetches while
     // keeping Y/Z untouched for border-color sampling, and forces SWIZ_W = A6XX_TEX_ONE on all
     // non-alpha formats (R*, RG*, RG11B10_FLOAT, Depth/Stencil) while leaving A8_UNORM (native
-    // FMT6_A8_UNORM) and RGBA/BGRA/YCbCr at (X, Y, Z, W).
+    // FMT6_A8_UNORM) and RGBA/BGRA at (X, Y, Z, W).
+    // Bi-planar YCbCr formats (NV12/P010) use {Z, X, Y, W} per fd6_view.cc:46-68.
     base[0] = A6XX_TEX_X;
     base[1] = A6XX_TEX_Y;
     base[2] = A6XX_TEX_Z;
     base[3] = A6XX_TEX_W;
     switch (fmt) {
+        case NM_FMT_YCBCR_420V:
+        case NM_FMT_YCBCR_420F:
+        case NM_FMT_YCBCR_P010:
+            // Mesa 85fda3b36405 fdl6_format_swiz() (fd6_view.cc:46-68):
+            // Adreno TPL1 2-plane YCbCr returns (Cb, Y, Cr, 1); swizzle {Z, X, Y, W} yields
+            // (Cr, Y, Cb, 1) matching Vulkan VK_FORMAT_G8_B8R8_2PLANE_420_UNORM.
+            base[0] = A6XX_TEX_Z;
+            base[1] = A6XX_TEX_X;
+            base[2] = A6XX_TEX_Y;
+            base[3] = A6XX_TEX_W;
+            return;
         case NM_FMT_R8_UNORM:
         case NM_FMT_R8_UNORM_SRGB:
         case NM_FMT_R8_SNORM:
@@ -658,11 +670,8 @@ void format_default_swizzle(uint16_t fmt, enum a6xx_tex_swiz base[4]) {
             break;
         case NM_FMT_GBGR422:
         case NM_FMT_BGRG422:
-        case NM_FMT_YCBCR_420V:
-        case NM_FMT_YCBCR_420F:
-        case NM_FMT_YCBCR_P010:
-            // Match Mesa fd6_view.cc:44-68 & Metal GBGR422/BGRG422/RGB*_420_2P spec:
-            // Adreno TPL1 decodes 4:2:2 and 2-plane 4:2:0 into (X=Y, Y=Cb/U, Z=Cr/V) with WZYX swap;
+            // Match Mesa fd6_view.cc:44-68 & Metal GBGR422/BGRG422 spec:
+            // Adreno TPL1 decodes 4:2:2 into (X=Y, Y=Cb/U, Z=Cr/V) with WZYX swap;
             // swizzle to Metal (.r=Cr/V, .g=Y, .b=Cb/U, .a=1.0).
             base[0] = A6XX_TEX_Z;
             base[1] = A6XX_TEX_X;
@@ -967,21 +976,6 @@ NmEmitStatus nm_a740_pack_ubo_descriptor(uint64_t gpu_va, uint64_t size_bytes,
     out_dwords[1] =
         A6XX_UBO_1_BASE_HI(static_cast<uint32_t>((gpu_va >> 32u) & 0x1FFFFULL)) |
         A6XX_UBO_1_SIZE(static_cast<uint32_t>(vec4s));
-    return NM_EMIT_OK;
-}
-
-NmEmitStatus nm_a740_pack_texture_presence(uint64_t slot_va, uint64_t low, uint64_t high,
-                                           uint32_t out_dwords[16]) {
-    // A740 consumes the first two dwords as a UBO descriptor. Store the
-    // 128-bit mask in the final aligned 16 bytes of the 64B descriptor slot.
-    constexpr uint64_t offset = NM_A740_BINDLESS_DESC_BYTES - 16;
-    if (!slot_va || slot_va > UINT64_MAX - offset) return NM_EMIT_ERR_INVALID_ARGUMENT;
-    const NmEmitStatus status = nm_a740_pack_ubo_descriptor(slot_va + offset, 16, out_dwords);
-    if (status != NM_EMIT_OK) return status;
-    out_dwords[12] = static_cast<uint32_t>(low);
-    out_dwords[13] = static_cast<uint32_t>(low >> 32);
-    out_dwords[14] = static_cast<uint32_t>(high);
-    out_dwords[15] = static_cast<uint32_t>(high >> 32);
     return NM_EMIT_OK;
 }
 
@@ -1453,15 +1447,16 @@ NmEmitStatus nm_a740_pack_sampler_descriptor(const NmA740SamplerDescParams *para
 
     const enum a6xx_tex_aniso aniso = map_aniso(params->max_anisotropy);
     const bool use_aniso = (aniso != A6XX_TEX_ANISO_1);
-    const auto filter = [use_aniso](uint32_t value) {
-        switch (value) {
-            case NM_A740_FILTER_CUBIC: return A6XX_TEX_CUBIC;
+    // Mesa tu6_tex_filter (tu_util.h:345-356).
+    const auto map_filter = [use_aniso](uint32_t filter) -> enum a6xx_tex_filter {
+        switch (filter) {
             case NM_A740_FILTER_LINEAR: return use_aniso ? A6XX_TEX_ANISO : A6XX_TEX_LINEAR;
-            default: return A6XX_TEX_NEAREST;
+            case NM_A740_FILTER_CUBIC:  return A6XX_TEX_CUBIC;
+            default:                    return A6XX_TEX_NEAREST;
         }
     };
-    const enum a6xx_tex_filter mag = filter(params->mag_filter);
-    const enum a6xx_tex_filter min = filter(params->min_filter);
+    const enum a6xx_tex_filter mag = map_filter(params->mag_filter);
+    const enum a6xx_tex_filter min = map_filter(params->min_filter);
     const bool mip_linear = (params->mip_filter == NM_A740_MIP_LINEAR);
     const bool mip_none = (params->mip_filter == NM_A740_MIP_NONE);
 

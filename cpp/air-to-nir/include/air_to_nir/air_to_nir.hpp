@@ -50,7 +50,6 @@ struct LoweringOptions {
     bool single_sample = false;
     bool tier2_argbuf = false;
     bool binning_pass = false;
-    bool force_flat_cfg = false; // Retry a rejected structured entry without changing process-wide options.
     bool capture_nir = false;
     bool capture_disasm = false;
     uint32_t raster_sample_count = 1u;
@@ -121,7 +120,6 @@ struct LoweredReflectionMeta {
     uint32_t local_size[3] = {0, 0, 0};
     uint32_t fb_fetch_mask = 0;
     bool uses_bindless = false;
-    bool uses_texture_presence = false;
     bool uses_discard = false;
     bool uses_subgroups = false;
     bool uses_shared_mem = false;
@@ -196,6 +194,9 @@ inline bool ir3_spill_matrix_exceeds_budget(uint64_t num_blocks,
     if (limit == 0u || num_blocks == 0u || num_defs == 0u) return false;
     return num_defs > (limit / num_blocks);
 }
+
+// Shaders with more instructions than this keep the first result instead of compiling variants of it to pick the best.
+void set_retry_instruction_limit(uint32_t instructions);
 
 // Compiles a parsed AirModule entry function all the way through Mesa NIR -> A740 IR3.
 // When NM_AIR_HAS_MESA is not defined, returns NM_AIR_ERR_BACKEND_UNAVAILABLE honestly.

@@ -374,23 +374,21 @@ int main(int argc, char **argv) {
     if (argc < 2) {
         std::fprintf(stderr,
                      "Usage: %s <input.metallib> [--cache-dir <dir>] [--fs-desc-set-1] [--chip a725|a740|a750|0x...]"
-                     " [--fc-manifest <json>]...\n",
+                     " [--fc-manifest <json>]... [--shard <k>/<n>]\n",
                      argv[0]);
         return 2;
     }
     const char *metallib_path = argv[1];
     const char *cache_dir = nullptr;
     bool fs_desc_set_1 = false;
-    bool with_binning = false;
     uint32_t chip_id = NM_AIR_CHIP_ADRENO_740;
+    uint32_t shard = 0u, shards = 1u;
     std::vector<std::string> manifest_paths;
     for (int i = 2; i < argc; ++i) {
         if (std::strcmp(argv[i], "--cache-dir") == 0 && i + 1 < argc) {
             cache_dir = argv[++i];
         } else if (std::strcmp(argv[i], "--fs-desc-set-1") == 0) {
             fs_desc_set_1 = true;
-        } else if (std::strcmp(argv[i], "--with-binning") == 0) {
-            with_binning = true;
         } else if (std::strcmp(argv[i], "--chip") == 0 && i + 1 < argc) {
             const char *c = argv[++i];
             if (std::strcmp(c, "a725") == 0 || std::strcmp(c, "A725") == 0 || std::strcmp(c, "725") == 0) {
@@ -410,6 +408,12 @@ int main(int argc, char **argv) {
             }
         } else if (std::strcmp(argv[i], "--fc-manifest") == 0 && i + 1 < argc) {
             manifest_paths.emplace_back(argv[++i]);
+        } else if (std::strcmp(argv[i], "--shard") == 0 && i + 1 < argc) {
+            // Compile every n-th entry point and specialization, so that several processes share one library.
+            if (std::sscanf(argv[++i], "%u/%u", &shard, &shards) != 2 || shards == 0u || shard >= shards) {
+                std::fprintf(stderr, "ERROR: invalid --shard '%s'\n", argv[i]);
+                return 2;
+            }
         }
     }
     if (manifest_paths.empty()) {
@@ -468,12 +472,22 @@ int main(int argc, char **argv) {
     }
 
     uint32_t total_entries = 0, skipped_visible = 0, skipped_nobc = 0;
-    uint32_t pass = 0, pass_fc0 = 0, pass_synthetic_fc = 0, fail = 0;
+    uint32_t pass = 0, pass_fc0 = 0, pass_synthetic_fc = 0, missing_fc = 0, fail = 0;
     uint32_t cache_hits = 0, cache_stores = 0;
     uint64_t total_ir3_bytes = 0;
     uint32_t fp16_count = 0, subgroup_count = 0, inline_smp_count = 0;
     std::map<int, uint32_t> status_hist;
     std::map<std::string, uint32_t> err_hist;
+
+    // Tiled passes draw every vertex shader a second time as its position-only variant (NM_AIR_FLAG_BINNING_PASS), which has its own entry.
+    uint32_t binning_pass = 0;
+    const auto compile_binning = [&](NmAirCompileRequest req) {
+        req.flags |= NM_AIR_FLAG_BINNING_PASS;
+        NmAirCompiledShader sh{};
+        int hit = 0;
+        if (nm_air_compile_cached(comp, cache_dir, &req, &sh, &hit) == NM_AIR_OK) ++binning_pass;
+        nm_air_shader_free(&sh);
+    };
 
     std::unordered_map<std::string, uint32_t> fn_stage_by_name;
     for (uint32_t i = 0; i < fcnt; ++i) {
@@ -486,6 +500,7 @@ int main(int argc, char **argv) {
             continue;
         }
         fn_stage_by_name[fns[i].name] = fns[i].stage;
+        if (i % shards != shard) continue;
         ++total_entries;
 
         // Always compile first with func_constant_count=0 so cached entries match real
@@ -503,6 +518,12 @@ int main(int argc, char **argv) {
         NmAirStatus st = cache_dir ? nm_air_compile_cached(comp, cache_dir, &req, &sh, &hit)
                                    : nm_air_compile(comp, &req, &sh);
         bool used_synthetic_fc = false;
+        if (st == NM_AIR_ERR_MISSING_REQUIRED_FC && cache_dir) {
+            // Compiled below with the constants of the manifest, or on the device.
+            ++missing_fc;
+            nm_air_shader_free(&sh);
+            continue;
+        }
         if (st == NM_AIR_ERR_MISSING_REQUIRED_FC) {
             // Coverage probe with synthetic zero FCs ONLY when required FCs are absent;
             // never store synthetic probe keys into the runtime binary cache.
@@ -528,6 +549,7 @@ int main(int argc, char **argv) {
             if (sh.reflection.flags & NM_AIR_REFL_USES_FP16) ++fp16_count;
             if (sh.reflection.flags & NM_AIR_REFL_USES_SUBGROUPS) ++subgroup_count;
             if (sh.reflection.inline_sampler_count > 0) ++inline_smp_count;
+            if (cache_dir && fns[i].stage == NM_AIR_STAGE_VERTEX) compile_binning(req);
         } else {
             ++fail;
             std::string e = sh.error_detail_utf8 ? sh.error_detail_utf8 : "<empty>";
@@ -535,20 +557,6 @@ int main(int argc, char **argv) {
             err_hist[std::to_string(static_cast<int>(st)) + "|" + e]++;
         }
         nm_air_shader_free(&sh);
-        if (with_binning && st == NM_AIR_OK && !used_synthetic_fc && fns[i].stage == NM_AIR_STAGE_VERTEX) {
-            NmAirCompileRequest breq = req;
-            breq.flags |= NM_AIR_FLAG_BINNING_PASS;
-            NmAirCompiledShader bsh{};
-            int bhit = 0;
-            const NmAirStatus bst = cache_dir ? nm_air_compile_cached(comp, cache_dir, &breq, &bsh, &bhit)
-                                              : nm_air_compile(comp, &breq, &bsh);
-            if (bst == NM_AIR_OK) {
-                if (bhit) ++cache_hits;
-                else if (cache_dir) ++cache_stores;
-                total_ir3_bytes += bsh.ir3_byte_count;
-            }
-            nm_air_shader_free(&bsh);
-        }
     }
 
     // Compile and cache specialized FC tuples from --fc-manifest matching this MTLB slice.
@@ -569,6 +577,7 @@ int main(int argc, char **argv) {
 
         const std::string dedup = canonical_manifest_key(me, req_flags);
         if (!seen_manifest_keys.insert(dedup).second) continue;
+        if (seen_manifest_keys.size() % shards != shard) continue;
         ++fc_manifest_matched;
 
         NmAirCompileRequest req{};
@@ -589,6 +598,7 @@ int main(int argc, char **argv) {
         status_hist[static_cast<int>(st)]++;
         if (st == NM_AIR_OK) {
             ++fc_manifest_pass;
+            if (cache_dir && sit->second == NM_AIR_STAGE_VERTEX) compile_binning(req);
             ++pass;
             if (hit) ++cache_hits;
             else if (cache_dir) ++cache_stores;
@@ -607,14 +617,14 @@ int main(int argc, char **argv) {
     }
 
     std::printf("{\"fcnt\":%u,\"entries\":%u,\"skipped_vis\":%u,\"skipped_nobc\":%u,"
-                "\"pass\":%u,\"pass_fc0\":%u,\"pass_synthetic_fc\":%u,\"fail\":%u,"
+                "\"pass\":%u,\"pass_fc0\":%u,\"pass_synthetic_fc\":%u,\"missing_fc\":%u,\"fail\":%u,"
                 "\"fc_manifest_matched\":%u,\"fc_manifest_pass\":%u,\"fc_manifest_fail\":%u,"
-                "\"cache_hits\":%u,\"cache_stores\":%u,"
+                "\"cache_hits\":%u,\"cache_stores\":%u,\"binning\":%u,"
                 "\"ir3_bytes\":%llu,\"fp16\":%u,\"sg\":%u,\"ismp\":%u,\"statuses\":{",
                 fcnt, total_entries, skipped_visible, skipped_nobc,
-                pass, pass_fc0, pass_synthetic_fc, fail,
+                pass, pass_fc0, pass_synthetic_fc, missing_fc, fail,
                 fc_manifest_matched, fc_manifest_pass, fc_manifest_fail,
-                cache_hits, cache_stores,
+                cache_hits, cache_stores, binning_pass,
                 static_cast<unsigned long long>(total_ir3_bytes),
                 fp16_count, subgroup_count, inline_smp_count);
     bool first = true;

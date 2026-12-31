@@ -45,7 +45,6 @@ struct NirBuildOutput {
     NmAirStatus status = NM_AIR_OK;
     std::string error_detail;
     nir_shader *nir = nullptr;
-    bool used_structured_cfg = false;
     LoweredReflectionMeta meta;
 };
 
@@ -58,13 +57,7 @@ LoweringResult compile_ycbcr_csc_cs(void *mesa_ir3_compiler,
                                     uint32_t chip_id,
                                     uint32_t matrix,
                                     bool full_range,
-                                    bool is_p010,
-                                    bool separate_planes = false);
-
-LoweringResult compile_xr10_csc_cs(void *mesa_ir3_compiler,
-                                   uint32_t chip_id,
-                                   bool is_64bit,
-                                   bool apply_srgb_decode);
+                                    bool is_p010);
 #endif
 
 } // namespace nm::air
