@@ -10399,6 +10399,18 @@ nmv2_ios_root_unlocked:
         CFRetain(iosurface);
         placeholder->_iosurface = iosurface;
         placeholder->_physRange = physRange;
+        // The retained IOSurface keeps this mapping alive. Resolve its VM identity
+        // once, before publication, so checking every no-copy buffer against every
+        // live shadow does not issue a mach_vm_region_recurse per pair. Leave a
+        // failed lookup deferred for the normal conservative alias check.
+        auto &mapped = placeholder->_physRange;
+        uint64_t object = 0, offset = 0;
+        if (mapped.iosurfaceId && !mapped.vmObjQueried && !mapped.vmObjectId &&
+            nm_v2_query_vm_object_identity(mapped.cpuBaseAddr, mapped.byteExtent, &object, &offset) && object) {
+            mapped.vmObjectId = object;
+            mapped.vmObjectOffset = offset;
+            mapped.vmObjQueried = 1u;
+        }
         placeholder->_plane = plane;
         placeholder->_slice = slice;
         placeholder->_origBpr = origBpr;
@@ -56056,6 +56068,18 @@ extern "C" const void *nm_v2_host_test_shared_desc_arena_ptr(id<MTLDevice> devic
         ptr = (__bridge const void *)st->_sharedDescArenaChunk;
     }
     return ptr;
+}
+
+extern "C" BOOL nm_v2_host_test_shadow_identity(id<MTLTexture> tex) {
+    NMV2IoSurfaceShadowRoot *root = ((NMV2Texture *)tex)->_iosurfaceShadowRoot;
+    if (!root) return NO;
+    const auto &r = root->_physRange;
+    const auto host = nm_v2_make_phys_range(0, 0, r.cpuBaseAddr, 0, r.byteExtent);
+    if (!host.vmObjectId || !r.vmObjQueried || r.vmObjectId != host.vmObjectId ||
+        r.vmObjectOffset != host.vmObjectOffset || !nm_v2_phys_ranges_may_overlap(r, host)) return NO;
+    auto adjacent = host;
+    adjacent.vmObjectOffset += r.byteExtent;
+    return !nm_v2_phys_ranges_may_overlap(r, adjacent);
 }
 
 extern "C" BOOL nm_v2_host_test_texture_backing_info(id<MTLTexture> tex,

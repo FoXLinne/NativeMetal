@@ -199,6 +199,7 @@ extern "C" BOOL nm_v2_host_test_install_inspected_reflection(id<MTLFunction> fn,
 extern "C" void nm_v2_host_test_hold_air_compiler_lock(id<MTLDevice> device, uint32_t holdUs, void (^acquired)(void));
 extern "C" uint64_t nm_v2_host_test_buffer_tracking_root_token(id<MTLBuffer> buf);
 extern "C" const void *nm_v2_host_test_shared_desc_arena_ptr(id<MTLDevice> device);
+extern "C" BOOL nm_v2_host_test_shadow_identity(id<MTLTexture> tex);
 extern "C" BOOL nm_v2_host_test_texture_backing_info(id<MTLTexture> tex,
                                                      BOOL *outIsShadow,
                                                      BOOL *outIsGpuReadOnly,
@@ -5676,6 +5677,7 @@ static void test_iosurface_active_ro_then_rw_shadow_fallback(id<MTLDevice> dev) 
         uint64_t rwTok = 0;
         assert(nm_v2_host_test_texture_backing_info(rwTex, &isShadow, &isRo, &rwTok));
         assert(isShadow && !isRo && rwTok != 0 && rwTok != roTok);
+        assert(nm_v2_host_test_shadow_identity(rwTex));
 
         // 2b. While roTex is STILL live (and surf's IOSurfaceID is now in _rwSeenIoSurfaceIds),
         //     another RO import must keep compatible RO access (never self-conflict into nil).
