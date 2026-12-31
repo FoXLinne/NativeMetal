@@ -30,6 +30,7 @@
 #include <pthread.h>
 
 #include "NativeMetalV2FFI.h"
+extern "C" uint64_t nm_v2_test_shadow_image_hash(IOSurfaceRef, uint32_t, uint32_t, uint32_t);
 extern "C" void nm_v2_test_reset_dpu_ubwc_mode_cache(void);
 extern "C" void nm_v2_test_set_params_flags(NmV2Device *dev, uint32_t add_flags, uint32_t clear_flags);
 extern "C" void nm_v2_test_set_force_submit_status(NmV2Device *dev, int32_t has_status, int32_t status);
@@ -5807,6 +5808,36 @@ static void test_iosurface_active_ro_then_rw_shadow_fallback(id<MTLDevice> dev) 
         };
         IOSurfaceRef ySurf = IOSurfaceCreate((__bridge CFDictionaryRef)yProps);
         assert(ySurf != nullptr);
+        assert(!nm_v2_test_shadow_image_hash(ySurf, yw, yh, 0));
+        for (uint32_t code : {(uint32_t)'420f', (uint32_t)'444f'}) {
+            NSMutableDictionary *props = [yProps mutableCopy];
+            props[(id)kIOSurfacePixelFormat] = @(code);
+            if (code == (uint32_t)'444f') {
+                NSMutableDictionary *uv = [planes[1] mutableCopy];
+                uv[(id)kIOSurfacePlaneWidth] = @(yw);
+                uv[(id)kIOSurfacePlaneHeight] = @(yh);
+                uv[(id)kIOSurfacePlaneBytesPerRow] = @(2 * yw);
+                uv[(id)kIOSurfacePlaneSize] = @(2 * yw * yh);
+                props[(id)kIOSurfacePlaneInfo] = @[planes[0], uv];
+                props[(id)kIOSurfaceAllocSize] = @(3 * yw * yh);
+            }
+            IOSurfaceRef image = IOSurfaceCreate((__bridge CFDictionaryRef)props);
+            assert(image);
+            const uint32_t packed = code == (uint32_t)'444f' ? 503u : 0u;
+            auto fill = [&](int value) {
+                assert(IOSurfaceLock(image, 0, nullptr) == 0);
+                memset(IOSurfaceGetBaseAddressOfPlane(image, 0), value, yw * yh);
+                assert(IOSurfaceUnlock(image, 0, nullptr) == 0);
+            };
+            fill(10);
+            uint64_t original = nm_v2_test_shadow_image_hash(image, yw, yh, packed);
+            assert(original && original == nm_v2_test_shadow_image_hash(image, yw, yh, packed));
+            assert(!nm_v2_test_shadow_image_hash(image, yw, yh + 1, packed));
+            fill(90);
+            assert(original != nm_v2_test_shadow_image_hash(image, yw, yh, packed));
+            CFRelease(image);
+        }
+        fprintf(stderr, "PASS: shadow-backed 420f and 444f image fingerprints and bounds\n");
         const MTLPixelFormat rejectedYcbcrFmts[] = {
             MTLPixelFormatInvalid,
             (MTLPixelFormat)500,

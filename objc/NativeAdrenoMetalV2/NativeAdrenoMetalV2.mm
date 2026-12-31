@@ -45069,6 +45069,21 @@ static inline uint64_t nm_v2_ycbcr_sample_hash(NMV2Texture *tex) {
     return hash ? hash : 1ULL;
 }
 
+#if NM_V2_HOST_TEST
+extern "C" uint64_t nm_v2_test_shadow_image_hash(IOSurfaceRef surface, uint32_t w, uint32_t h, uint32_t format) {
+    NMV2YcbcrRgbEntry *entry = [NMV2YcbcrRgbEntry new];
+    entry->_width = w;
+    entry->_height = h;
+    entry->_packedFormat = format;
+    NMV2Texture *tex = [NMV2Texture new];
+    tex->_ycbcrSourceTex = [NMV2Texture new];
+    tex->_ycbcrRgbEntry = entry;
+    CFRetain(surface);
+    tex->_iosurface = surface;
+    return nm_v2_ycbcr_sample_hash(tex);
+}
+#endif
+
 // While /private/var/ngpu/trace-ycbcr exists, the compositor logs the textures it makes of YCbCr surfaces and, for each
 // use of one, whether the RGB copy was filled again. The hash is that of nm_v2_ycbcr_sample_hash, which a decoded frame of a
 // file reproduces, and rgb is what the copy held before. 6000 lines after the file was created or touched.
