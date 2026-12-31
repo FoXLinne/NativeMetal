@@ -144,7 +144,6 @@ extern "C" id<MTLFunction> nm_v2_host_test_make_glir_function(id<MTLDevice> devi
                                                               MTLFunctionType fnType);
 
 extern "C" uint32_t nm_v2_host_test_texture_hw_sample_count(id<MTLTexture> tex);
-extern "C" bool nm_v2_host_test_update_owner(void);
 extern "C" uint32_t nm_v2_host_test_set_chip_id(id<MTLDevice> device, uint32_t chipId);
 extern "C" BOOL nm_v2_host_test_scheduled_present_enabled(id<MTLDevice> device);
 extern "C" void nm_v2_host_test_default_gpu_priorities(BOOL isCompositor,
@@ -8721,7 +8720,6 @@ int main() {
         NMV2_RUN_TEST(test_r15_64b_bindless_local_arena_and_compute_bundle, dev);
         NMV2_RUN_TEST(test_occlusion_query_validation_dedup_batching_and_lazy_scratch, dev);
         NMV2_RUN_TEST(test_iosurface_active_ro_then_rw_shadow_fallback, dev);
-        assert(nm_v2_host_test_update_owner());
         NMV2_RUN_TEST(test_a740_shared_rt_ubwc_gate_small_slab_and_wc_iosurface, dev);
         NMV2_RUN_TEST(test_a740_scheduled_present_and_ios_feature_sets, dev);
         NMV2_RUN_TEST(test_tier2_null_desc_gpu_handle_and_heap_cs_only_tiled63, dev);

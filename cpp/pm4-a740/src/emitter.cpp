@@ -1682,7 +1682,8 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
         return e && e[0] != '\0' && e[0] != '0';
     }();
     const bool a740_ubwc_uche_ok =
-        (limits.chip_id == NM_ADRENO740_CHIP_ID) && !sDisableUbwcUcheCoherent;
+        (limits.chip_id == NM_ADRENO740_CHIP_ID || limits.chip_id == NM_ADRENO725_CHIP_ID) &&
+        !sDisableUbwcUcheCoherent;
     const uint32_t lrz_active_slots =
         std::min<uint32_t>(nm_pm4_lrz_active_slots(limits.chip_id), NM_PM4_LRZ_MAX_SLOTS);
     const uint32_t vsc_min_bo_bytes =

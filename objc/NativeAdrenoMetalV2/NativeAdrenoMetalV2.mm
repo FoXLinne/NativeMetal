@@ -3471,30 +3471,18 @@ static void nm_v2_ca_refresh_live_toggles(uint64_t nowNs) {
 }
 
 static std::atomic<bool> gNmWsFinishHooked{false};
-// backboardd starts display updates on render workers as well as the main thread.
-// Only the initiating thread may defer work to the matching finish hook. A finish
-// on another thread also invalidates the original thread's cookie.
+static std::atomic<bool> gNmWsInExternalUpdate{false};
 static std::atomic<uint64_t> gNmWsExternalUpdateStartNs{0};
-static thread_local uint64_t tNmWsUpdateCookie = 0;
-static inline void nm_v2_ws_begin_update(uint64_t start) {
-    tNmWsUpdateCookie = start;
-    gNmWsExternalUpdateStartNs.store(start, std::memory_order_release);
-}
-static inline void nm_v2_ws_end_update(void) {
-    gNmWsExternalUpdateStartNs.store(0, std::memory_order_release);
-    tNmWsUpdateCookie = 0;
-}
 static inline BOOL nm_v2_is_ws_in_external_update(void) {
-    const uint64_t start = tNmWsUpdateCookie;
-    if (!start || !gNmWsFinishHooked.load(std::memory_order_acquire) ||
-        gNmWsExternalUpdateStartNs.load(std::memory_order_acquire) != start) return NO;
-    const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-    return now >= start && now - start < 150000000ULL;
+    if (pthread_main_np() == 0 ||
+        !gNmWsFinishHooked.load(std::memory_order_acquire) ||
+        !gNmWsInExternalUpdate.load(std::memory_order_acquire)) {
+        return NO;
+    }
+    const uint64_t nowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    const uint64_t startNs = gNmWsExternalUpdateStartNs.load(std::memory_order_relaxed);
+    return (nowNs >= startNs && (nowNs - startNs) < 150000000ULL);
 }
-#if TARGET_OS_IPHONE && !defined(NM_V2_HOST_TEST)
-static std::atomic<uint32_t> gNmWsWorkerFrames{0}, gNmWsOffloaded{0}, gNmWsWaits{0};
-static std::atomic<uint32_t> gNmWsCaptures{0}, gNmWsXrUploads{0}, gNmWsAsyncCommits{0};
-#endif
 static void nm_v2_ws_register_queue(id queue);
 static void nm_v2_ws_drain_pending_submits(void);
 
@@ -3567,10 +3555,8 @@ __attribute__((constructor)) static void nm_v2_init_ca_pacing_from_bootargs(void
             const uint64_t askedNs = gNmCaLastAskNs.load(std::memory_order_relaxed);
             gNmCaUpdateBeganNs.store((askedNs && nowNs > askedNs && (nowNs - askedNs) < 3000000ULL) ? askedNs : nowNs,
                                      std::memory_order_relaxed);
-            nm_v2_ws_begin_update(nowNs);
-#if TARGET_OS_IPHONE && !defined(NM_V2_HOST_TEST)
-            if (!pthread_main_np()) gNmWsWorkerFrames.fetch_add(1, std::memory_order_relaxed);
-#endif
+            gNmWsExternalUpdateStartNs.store(nowNs, std::memory_order_relaxed);
+            gNmWsInExternalUpdate.store(true, std::memory_order_release);
             if (__builtin_expect(gNmCpuProf.active.load(std::memory_order_relaxed), 0)) {
                 gNmCpuProf.wsFrames.fetch_add(1u, std::memory_order_relaxed);
             }
@@ -3586,7 +3572,7 @@ __attribute__((constructor)) static void nm_v2_init_ca_pacing_from_bootargs(void
             const bool prof = __builtin_expect(gNmCpuProf.active.load(std::memory_order_relaxed), 0);
             const uint64_t t0 = prof ? clock_gettime_nsec_np(CLOCK_UPTIME_RAW) : 0ULL;
             nm_v2_ws_drain_pending_submits();
-            nm_v2_ws_end_update();
+            gNmWsInExternalUpdate.store(false, std::memory_order_release);
             if (prof) {
                 gNmCpuProf.wsFinishCalls.fetch_add(1u, std::memory_order_relaxed);
                 gNmCpuProf.wsFinishDrainNs.fetch_add(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0, std::memory_order_relaxed);
@@ -3596,27 +3582,6 @@ __attribute__((constructor)) static void nm_v2_init_ca_pacing_from_bootargs(void
         gNmWsFinishHooked.store(true, std::memory_order_release);
         os_log(OS_LOG_DEFAULT, "NativeAdrenoMetalV2: hooked CAWindowServerDisplay finishExternalUpdate:withFlags:debugInfo:");
     }
-
-#if TARGET_OS_IPHONE && !defined(NM_V2_HOST_TEST)
-    // On marble some backboardd handoffs go straight to IOMFB. Drain CPU
-    // submissions at that boundary, without waiting on the GPU fence.
-    if (auto reg = reinterpret_cast<void (*)(void (*)(void))>(
-            dlsym(RTLD_DEFAULT, "marble_register_ws_submit_drain"))) {
-        reg(nm_v2_ws_drain_pending_submits);
-    }
-    SEL finishShort = sel_registerName("finishExternalUpdate:withFlags:");
-    Method shortMethod = display ? class_getInstanceMethod(display, finishShort) : nullptr;
-    if (shortMethod && method_getNumberOfArguments(shortMethod) == 4) {
-        auto original = reinterpret_cast<BOOL (*)(id, SEL, void *, uint32_t)>(
-            method_getImplementation(shortMethod));
-        method_setImplementation(shortMethod, imp_implementationWithBlock(^BOOL(id obj, void *update, uint32_t flags) {
-            nm_v2_ws_drain_pending_submits();
-            nm_v2_ws_end_update();
-            return original(obj, finishShort, update, flags);
-        }));
-        gNmWsFinishHooked.store(true, std::memory_order_release);
-    }
-#endif
 
     // 3. ca-free-wakeup=1 -> CAWindowServerDisplay nextWakeupTime early-wakeup phase hook
     if (nm_v2_bootarg_set("ca-free-wakeup=1")) {
@@ -10886,17 +10851,6 @@ nmv2_ios_root_unlocked:
                    (unsigned long long)transH,
                    (unsigned long long)transM,
                    (unsigned long long)slabA);
-#if TARGET_OS_IPHONE && !defined(NM_V2_HOST_TEST)
-            if ((n & 1023u) == 0 && nm_v2_is_window_server_proc()) {
-                os_log(OS_LOG_DEFAULT, "nmv2-ws worker=%u offloaded=%u sync=%u capture=%u xr=%u async=%u",
-                       gNmWsWorkerFrames.load(std::memory_order_relaxed),
-                       gNmWsOffloaded.load(std::memory_order_relaxed),
-                       gNmWsWaits.load(std::memory_order_relaxed),
-                       gNmWsCaptures.load(std::memory_order_relaxed),
-                       gNmWsXrUploads.load(std::memory_order_relaxed),
-                       gNmWsAsyncCommits.load(std::memory_order_relaxed));
-            }
-#endif
         }
     };
     if (!_ioSurfaceRootCond || !_liveIoSurfaceRoots || cpuTagDisabled) {
@@ -11288,9 +11242,6 @@ nmv2_ios_root_unlocked:
                     const uint8_t *srcBase = (const uint8_t *)surfBase + r->_physRange.relOffset;
                     uint8_t *dstBase = (uint8_t *)r->_res.cpu_ptr;
                     if (r->_xr10MtlFormat != 0u) {
-#if TARGET_OS_IPHONE && !defined(NM_V2_HOST_TEST)
-                        gNmWsXrUploads.fetch_add(1, std::memory_order_relaxed);
-#endif
                         nm_v2_xr10_upload_plane(dstBase, (size_t)r->_shadowBpr,
                                                 (size_t)r->_shadowWidth, (size_t)r->_shadowHeight,
                                                 srcBase, r->_origBpr,
@@ -29226,9 +29177,6 @@ static BOOL nm_v2_begin_planar_attachment(NMV2CommandBuffer *cb, NMV2Texture *ta
     }
     if (__builtin_expect(anySyncDirect || anyExtIosWrite, 0)) {
         NMV2_LOCK(self) {
-#if TARGET_OS_IPHONE && !defined(NM_V2_HOST_TEST)
-            if (anySyncDirect && !_hasDirectCaptureWrite) gNmWsCaptures.fetch_add(1, std::memory_order_relaxed);
-#endif
             if (anySyncDirect) _hasDirectCaptureWrite = YES;
             if (anyExtIosWrite) _hasExternalIosurfaceWrite = YES;
         }
@@ -32207,7 +32155,14 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
             return (e && e[0] != '\0' && e[0] != '0') ? YES : NO;
         }();
         const BOOL isWs = nm_v2_is_window_server_proc();
-        const BOOL wsInExtUpdate = isWs && nm_v2_is_ws_in_external_update();
+        BOOL wsInExtUpdate = NO;
+        if (isWs && pthread_main_np() != 0 &&
+            gNmWsFinishHooked.load(std::memory_order_acquire) &&
+            gNmWsInExternalUpdate.load(std::memory_order_acquire)) {
+            const uint64_t nowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+            const uint64_t startNs = gNmWsExternalUpdateStartNs.load(std::memory_order_relaxed);
+            wsInExtUpdate = (nowNs >= startNs && (nowNs - startNs) < 150000000ULL);
+        }
         const BOOL wsAsyncOk = isWs && !sWsInlineCommit && _queue->_rtSubmitExecutor != nullptr &&
                                !hasPresentAtCommit && !hasCapWrite &&
                                (!hasExtIosWrite || wsInExtUpdate);
@@ -32221,9 +32176,6 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
             if (preferInline) gNmCpuProf.wsCommitInline.fetch_add(1u, std::memory_order_relaxed);
             else gNmCpuProf.wsCommitAsync.fetch_add(1u, std::memory_order_relaxed);
         }
-#if TARGET_OS_IPHONE && !defined(NM_V2_HOST_TEST)
-        if (isWs && !preferInline) gNmWsAsyncCommits.fetch_add(1, std::memory_order_relaxed);
-#endif
         [_queue _commitBuffer:self preferInline:preferInline];
         if (__builtin_expect((hasCapWrite && !hasPresentAtCommit && !_hasShadowAtCommit) ||
                              (isWs && !sWsInlineCommit && hasExtIosWrite && !wsAsyncOk && !_hasShadowAtCommit), 0)) {
@@ -32304,32 +32256,32 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
     // Rust plan + PM4 emit + kernel SubmitManifestFlex with main-thread encoding of the next CB
     // (saving ~1.5-2.0 ms/frame on Thread 0), while `finishExternalUpdate` drains all pending
     // submissions strictly before handing the frame to DPU scanout (zero race).
-    if (_queue && isWs && !sWsSyncCaw && _queue->_rtSubmitExecutor != nullptr &&
-        _hasGpuCommands && nm_v2_is_ws_in_external_update()) {
-        BOOL canAsync = NO;
-        NMV2_LOCK(self) {
-            canAsync = (!_hasDirectCaptureWrite &&
-                        _presentedDrawables.count == 0 &&
-                        !_hasEventWaits &&
-                        _curBatchShadowSyncs.count == 0 &&
-                        _committedShadowWriteRoots.count == 0 &&
-                        _error == nil);
-        }
-        if (canAsync) {
-#if TARGET_OS_IPHONE && !defined(NM_V2_HOST_TEST)
-            gNmWsOffloaded.fetch_add(1, std::memory_order_relaxed);
-#endif
-            if (__builtin_expect(gNmCpuProf.active.load(std::memory_order_relaxed), 0)) {
-                gNmCpuProf.wsCommitAsync.fetch_add(1u, std::memory_order_relaxed);
+    if (_queue && isWs && !sWsSyncCaw && pthread_main_np() != 0 &&
+        _queue->_rtSubmitExecutor != nullptr && _hasGpuCommands &&
+        gNmWsFinishHooked.load(std::memory_order_acquire) &&
+        gNmWsInExternalUpdate.load(std::memory_order_acquire)) {
+        const uint64_t nowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        const uint64_t startNs = gNmWsExternalUpdateStartNs.load(std::memory_order_relaxed);
+        if (nowNs >= startNs && (nowNs - startNs) < 150000000ULL) {
+            BOOL canAsync = NO;
+            NMV2_LOCK(self) {
+                canAsync = (!_hasDirectCaptureWrite &&
+                            _presentedDrawables.count == 0 &&
+                            !_hasEventWaits &&
+                            _curBatchShadowSyncs.count == 0 &&
+                            _committedShadowWriteRoots.count == 0 &&
+                            _error == nil);
             }
-            [_queue _commitBuffer:self preferInline:NO];
-            nm_v2_cpuprof_on_commit();
-            return ([self status] != MTLCommandBufferStatusError);
+            if (canAsync) {
+                if (__builtin_expect(gNmCpuProf.active.load(std::memory_order_relaxed), 0)) {
+                    gNmCpuProf.wsCommitAsync.fetch_add(1u, std::memory_order_relaxed);
+                }
+                [_queue _commitBuffer:self preferInline:NO];
+                nm_v2_cpuprof_on_commit();
+                return ([self status] != MTLCommandBufferStatusError);
+            }
         }
     }
-#if TARGET_OS_IPHONE && !defined(NM_V2_HOST_TEST)
-    if (isWs) gNmWsWaits.fetch_add(1, std::memory_order_relaxed);
-#endif
     if (_queue) {
         if (isWs && __builtin_expect(gNmCpuProf.active.load(std::memory_order_relaxed), 0)) {
             gNmCpuProf.wsCommitInline.fetch_add(1u, std::memory_order_relaxed);
@@ -46300,18 +46252,9 @@ static inline BOOL nm_v2_is_webkit_gpu_proc(void) {
         }
 #endif
         case MTLGPUFamilyApple4: {
-#if TARGET_OS_IOS
-            // WebKit gates ANGLE ES3 and WebGPU on Apple4. Keep compositor policy separate.
-            if (nm_v2_is_webkit_gpu_proc()) {
-                return YES;
-            }
+#if !TARGET_OS_OSX
+            if (nm_v2_is_webkit_gpu_proc()) return YES;
 #endif
-            // On A725 the Apple4 backdrop path leaves rectangular bands behind
-            // lock-screen text. Use QuartzCore's multipass blur on this compositor.
-            if (nm_v2_is_window_server_proc() &&
-                nm_v2_state_chip_id(nm_v2_state(self)) == NM_ADRENO725_CHIP_ID) {
-                return NO;
-            }
             // In WindowServer, QuartzCore checks `supportsFamily:Apple4` (MetalContext+3821 bit 3)
             // at 4 sites: `create_variable_blur_mip_surface`, `capture_backdrop`,
             // `create_blur_surface_internal`, and `add_path_buffer_texture`. With Apple4=NO it falls
@@ -55719,30 +55662,6 @@ static Class nm_v2_metal_device_class(void) {
 extern "C" void nm_v2_host_test_set_registry_id(id<MTLDevice> device, uint64_t registryID) {
     NMV2DeviceState *state = nm_v2_state(device);
     if (state) state->_registryID = registryID;
-}
-
-extern "C" bool nm_v2_host_test_update_owner(void) {
-    const bool saved = gNmWsFinishHooked.exchange(true);
-    dispatch_semaphore_t ready = dispatch_semaphore_create(0);
-    dispatch_semaphore_t resume = dispatch_semaphore_create(0);
-    dispatch_semaphore_t done = dispatch_semaphore_create(0);
-    __block bool owner = false, expired = false;
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        nm_v2_ws_begin_update(clock_gettime_nsec_np(CLOCK_UPTIME_RAW));
-        owner = nm_v2_is_ws_in_external_update();
-        dispatch_semaphore_signal(ready);
-        dispatch_semaphore_wait(resume, DISPATCH_TIME_FOREVER);
-        expired = !nm_v2_is_ws_in_external_update();
-        nm_v2_ws_end_update();
-        dispatch_semaphore_signal(done);
-    });
-    dispatch_semaphore_wait(ready, DISPATCH_TIME_FOREVER);
-    const bool other = nm_v2_is_ws_in_external_update();
-    nm_v2_ws_end_update();
-    dispatch_semaphore_signal(resume);
-    dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
-    gNmWsFinishHooked.store(saved);
-    return owner && !other && expired;
 }
 
 extern "C" uint32_t nm_v2_host_test_set_chip_id(id<MTLDevice> device, uint32_t chipId) {

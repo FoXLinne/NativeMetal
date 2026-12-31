@@ -1159,7 +1159,7 @@ NmEmitStatus IbWriter::emit_a740_sysmem_pre_color_clear_sync() {
     }();
     NmEmitStatus st = emit_ev(CCU_CLEAN_COLOR);
     if (st != NM_EMIT_OK) return st;
-    if (sSplitAllBarriersPreColor || is_a750() || is_a725()) {
+    if (sSplitAllBarriersPreColor || is_a750()) {
         st = emit_pkt7(CP_WAIT_MEM_WRITES, nullptr, 0);
         if (st != NM_EMIT_OK) return st;
         st = emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
@@ -1215,7 +1215,7 @@ NmEmitStatus IbWriter::emit_a740_sysmem_pre_ds_clear_sync() {
     }();
     NmEmitStatus st = emit_ev(CCU_CLEAN_DEPTH);
     if (st != NM_EMIT_OK) return st;
-    if (sSplitAllBarriersPreDs || is_a750() || is_a725()) {
+    if (sSplitAllBarriersPreDs || is_a750()) {
         st = emit_pkt7(CP_WAIT_MEM_WRITES, nullptr, 0);
         if (st != NM_EMIT_OK) return st;
         st = emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
@@ -1278,7 +1278,7 @@ NmEmitStatus IbWriter::emit_a740_sysmem_clear_sync(bool color_cleared, bool ds_c
         const char *e = getenv("NATIVE_METAL_SPLIT_ALL_BARRIERS");
         return e && e[0] != '\0' && e[0] != '0';
     }();
-    const bool split_clr_sync = sSplitAllBarriersClr || is_a750() || is_a725();
+    const bool split_clr_sync = sSplitAllBarriersClr || is_a750();
     if (split_clr_sync) {
         st = emit_pkt7(CP_WAIT_MEM_WRITES, nullptr, 0);
         if (st != NM_EMIT_OK) return st;
@@ -1368,7 +1368,7 @@ NmEmitStatus IbWriter::emit_a750_pre_generic_clear_sync(bool color_cleared, bool
     }
     const bool did_clean = need_clean_c || need_clean_d;
     const bool did_inv = need_inv_c || need_inv_d;
-    if ((sSplitAllBarriersGenClr || is_a750() || is_a725()) && did_clean && did_inv) {
+    if ((sSplitAllBarriersGenClr || is_a750()) && did_clean && did_inv) {
         st = emit_pkt7(CP_WAIT_MEM_WRITES, nullptr, 0);
         if (st != NM_EMIT_OK) return st;
         st = emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
@@ -1569,14 +1569,14 @@ NmEmitStatus IbWriter::emit_a740_barrier_ex(bool flush_writes, bool invalidate_r
     const bool dirty_non_buf = dirty_ccu_or_blit || ((dirty_domains_ & NM_DIRTY_IMAGE_WRITE) != 0u);
     const bool is_indirect_read = (resource_hints & 64u) != 0u;
     const bool is_explicit_untracked = (resource_hints & 128u) != 0u;
-    const bool allow_a740_ubwc_uche = !is_a750() && !is_a725() && !sDisableUbwcUcheCoherent;
+    const bool allow_a740_ubwc_uche = !is_a750() && !sDisableUbwcUcheCoherent;
     const bool ubwc_ok = ((resource_hints & 2u) == 0u) || allow_a740_ubwc_uche;
     const bool ccu_ok_for_sp =
         !dirty_ccu_or_blit ||
         (!sDisableHazardSpFastSync && !is_explicit_untracked &&
          (dirty_domains_ & NM_DIRTY_CP_MEM_WRITE) == 0u);
-    const bool heap_ok_for_sp = (is_a750() || is_a725()) ? !dirty_ccu_or_blit : ccu_ok_for_sp;
-    const bool tex_ccu_ok_for_sp = (is_a750() || is_a725()) ? !dirty_ccu_or_blit : ccu_ok_for_sp;
+    const bool heap_ok_for_sp = is_a750() ? !dirty_ccu_or_blit : ccu_ok_for_sp;
+    const bool tex_ccu_ok_for_sp = is_a750() ? !dirty_ccu_or_blit : ccu_ok_for_sp;
     const bool cs_to_cs_buf =
         fast_sync &&
         sp_buffer_stages &&
@@ -1590,7 +1590,7 @@ NmEmitStatus IbWriter::emit_a740_barrier_ex(bool flush_writes, bool invalidate_r
            (((resource_hints & 16u) != 0u) && !dirty_non_buf))) ||
          (!disable_cs_tex_uche &&
           ((((resource_hints & 1u) != 0u) && ((resource_hints & 8u) == 0u) && tex_ccu_ok_for_sp) ||
-           (!is_a750() && !is_a725() && heap_ok_for_sp && ((resource_hints & 8u) != 0u)))));
+           (!is_a750() && heap_ok_for_sp && ((resource_hints & 8u) != 0u)))));
     if (cs_to_cs_buf) {
         if (log_fast_sync_enabled()) {
             record_fs_hist(src_stages, dst_stages, resource_hints, dirty_domains_, false, false, true);
@@ -1872,7 +1872,7 @@ NmEmitStatus IbWriter::emit_a740_barrier_ex(bool flush_writes, bool invalidate_r
         const bool split_clean_inv =
             sSplitAllBarriers
                 ? (did_clean && need_inv)
-                : ((is_a750() || is_a725()) && same_cache_clean_inv);
+                : (is_a750() && same_cache_clean_inv);
         if (split_clean_inv) {
             NmEmitStatus st = emit_pkt7(CP_WAIT_MEM_WRITES, nullptr, 0);
             if (st != NM_EMIT_OK) return st;
