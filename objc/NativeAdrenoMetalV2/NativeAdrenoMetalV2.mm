@@ -3030,6 +3030,12 @@ struct NMV2CpuProfState {
 };
 
 static NMV2CpuProfState gNmCpuProf;
+static std::atomic<uint64_t> nmSeedUs{}, nmFfiUs{}, nmYuvUs{}, nmShadowUs{}, nmYuvCount{}, nmReuseCount{};
+struct NMV2StageTimer {
+    std::atomic<uint64_t>& total;
+    uint64_t start = nm_v2_uptime_ns();
+    ~NMV2StageTimer() { total.fetch_add((nm_v2_uptime_ns() - start)/1000, std::memory_order_relaxed); }
+};
 static thread_local uint32_t gNmCpuProfDepth = 0u;
 
 struct NMV2CpuProfScope {
@@ -4565,6 +4571,30 @@ static inline void nm_v2_xr10_pack_row(uint8_t *dstXr10,
     }
 }
 
+// Linear BGR10_XR (w30r) is the common WebKit tile. Decode four pixels
+// at a time with the same signed offset and scale used to build the FP16 LUT.
+static inline void nm_v2_xr10_unpack_block(uint16_t *dst, const uint8_t *src, size_t n, uint16_t fmt) {
+#if defined(__aarch64__)
+    if (fmt == MTLPixelFormatBGR10_XR) {
+        auto decode = [](uint32x4_t bits) {
+            const int32x4_t raw = vreinterpretq_s32_u32(vandq_u32(bits, vdupq_n_u32(1023)));
+            const float32x4_t x = vcvtq_f32_s32(vsubq_s32(raw, vdupq_n_s32(384)));
+            return vreinterpret_u16_f16(vcvt_f16_f32(vmulq_n_f32(x, 1.0f / 510.0f)));
+        };
+        while (n >= 4) {
+            const uint32x4_t px = vreinterpretq_u32_u8(vld1q_u8(src));
+            const uint16x4x4_t rgba = {{decode(vshrq_n_u32(px, 20)), decode(vshrq_n_u32(px, 10)),
+                                        decode(px), vdup_n_u16(0x3c00)}};
+            vst4_u16(dst, rgba);
+            dst += 16;
+            src += 16;
+            n -= 4;
+        }
+    }
+#endif
+    if (n) nm_v2_xr10_unpack_row(dst, src, n, fmt);
+}
+
 static void nm_v2_xr10_upload_plane(uint8_t *dstFp16, size_t dstBpr, size_t logW, size_t logH,
                                     const uint8_t *srcXr10, size_t srcBpr, size_t physW, size_t physH,
                                     uint16_t xr10Fmt, uint8_t rotMode) {
@@ -4587,7 +4617,7 @@ static void nm_v2_xr10_upload_plane(uint8_t *dstFp16, size_t dstBpr, size_t logW
             for (size_t x = 0; x < logW; ) {
                 const size_t n = std::min(logW - x, sizeof(block) / bpp);
                 memcpy(block, srcXr10 + y * srcBpr + x * bpp, n * bpp);
-                nm_v2_xr10_unpack_row((uint16_t *)dstRow + 4 * x, block, n, xr10Fmt);
+                nm_v2_xr10_unpack_block((uint16_t *)dstRow + 4 * x, block, n, xr10Fmt);
                 x += n;
             }
             if (dstBpr > dstRowBytes) {
@@ -10833,6 +10863,8 @@ nmv2_ios_root_unlocked:
                 rBud = self->_diagIoSurfaceRejBudget;
                 [self->_ioSurfaceRootCond unlock];
             }
+            os_log(nm_v2_os_log(), "nmv2-cost n=%u seeds=%llu submit=%llu yuv=%llu converted=%llu shadow=%llu reused=%llu",
+                   n, nmSeedUs.load(), nmFfiUs.load(), nmYuvUs.load(), nmYuvCount.load(), nmShadowUs.load(), nmReuseCount.load());
             os_log(nm_v2_os_log(),
                    "nmv2-pass-emit submits=%u gmem=%llu sysmem=%llu a740_demote=%llu msaa_gmem=%llu "
                    "fb_gmem=%llu fb_sysmem=%llu pool_h=%llu pool_m=%llu stage_a=%llu "
@@ -10875,7 +10907,7 @@ nmv2_ios_root_unlocked:
     }
     const bool profCommitSub = __builtin_expect(gNmCpuProf.active.load(std::memory_order_relaxed), 0) &&
                                pthread_equal(pthread_self(), gNmCpuProf.mainTid);
-    const uint64_t tSeeds0 = profCommitSub ? clock_gettime_nsec_np(CLOCK_UPTIME_RAW) : 0ULL;
+    const uint64_t tSeeds0 = nm_v2_uptime_ns();
     uint64_t usedRoots[128];
     const uint32_t nRoots = nm_v2_batch_import_roots(_dev, batch, usedRoots, 128);
     if (nRoots > 1 && nRoots <= 128) std::sort(usedRoots, usedRoots + nRoots);
@@ -10936,12 +10968,14 @@ nmv2_ios_root_unlocked:
     [_ioSurfaceRootCond unlock];
     const NmV2ImportSeed *ptr = !heapSeeds.empty() ? heapSeeds.data() : (stackCount > 0u ? stackSeeds : nullptr);
     const uint32_t count = !heapSeeds.empty() ? (uint32_t)heapSeeds.size() : stackCount;
-    const uint64_t tFfi0 = profCommitSub ? clock_gettime_nsec_np(CLOCK_UPTIME_RAW) : 0ULL;
+    const uint64_t tFfi0 = nm_v2_uptime_ns();
     if (profCommitSub) {
         gNmCpuProf.commitSeedsNs.fetch_add(tFfi0 - tSeeds0, std::memory_order_relaxed);
         gNmCpuProf.commitSeedsTotal.fetch_add(count, std::memory_order_relaxed);
     }
+    nmSeedUs.fetch_add((tFfi0 - tSeeds0)/1000, std::memory_order_relaxed);
     const int32_t crc = nm_v2_batch_commit_with_seeds(_dev, batch, ptr, count, outFence);
+    nmFfiUs.fetch_add((nm_v2_uptime_ns() - tFfi0)/1000, std::memory_order_relaxed);
     if (profCommitSub) {
         gNmCpuProf.commitFfiNs.fetch_add(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - tFfi0, std::memory_order_relaxed);
     }
@@ -11234,10 +11268,24 @@ nmv2_ios_root_unlocked:
                 if (outErr) *outErr = nm_make_error(NM_V2_ERR_BACKEND, @"IOSurfaceLock(RO) failed during shadow upload");
                 return NO;
             }
+            // A second read-only view of the same seeded w30r surface cannot
+            // mutate it. Direct writes invalidate the shadow on retirement.
+            // Preserve the conservative path for host aliases and writable imports.
+            bool readAliasesOnly = hasDirectAlias && curSeed && r->_xr10MtlFormat == MTLPixelFormatBGR10_XR &&
+                (e->_accessFlags & (kNMV2ShadowAccessDirectWrite | kNMV2ShadowAccessShadowWrite)) == 0 &&
+                upScope.leases.hostImportTokens.empty() && upScope.leases.ioSurfaceRoots.count != 0;
+            if (readAliasesOnly) {
+                for (NMV2IoSurfaceRoot *dr in upScope.leases.ioSurfaceRoots) {
+                    if (dr->_gpuAccessMask != 1u || !dr->_iosurfaceId || dr->_iosurfaceId != r->_physRange.iosurfaceId) {
+                        readAliasesOnly = false;
+                        break;
+                    }
+                }
+            }
             BOOL needsUpload = NO;
             [_shadowCond lock];
             // Kernel services write camera surfaces without advancing the seed, so a packed plane is read every time.
-            needsUpload = !r->_shadowHasValidData || (curSeed != r->_lastSyncedSeed) || hasDirectAlias ||
+            needsUpload = !r->_shadowHasValidData || (curSeed != r->_lastSyncedSeed) || (hasDirectAlias && !readAliasesOnly) ||
                 nm_v2_planar::isPackedPlane(r->_xr10MtlFormat);
             [_shadowCond unlock];
             const uint64_t copyStart = nm_v2_uptime_ns();
@@ -11303,6 +11351,8 @@ nmv2_ios_root_unlocked:
                 _diagShadowUploadCount.fetch_add(1ULL, std::memory_order_relaxed);
             }
             const uint64_t prepEnd = nm_v2_uptime_ns();
+            nmShadowUs.fetch_add((prepEnd - prepStart)/1000, std::memory_order_relaxed);
+            if (readAliasesOnly && !needsUpload) nmReuseCount.fetch_add(1, std::memory_order_relaxed);
             if (prepEnd - prepStart >= 4000000ULL) {
                 static std::atomic<unsigned> slow{0};
                 const unsigned seq = slow.fetch_add(1u, std::memory_order_relaxed);
@@ -45416,6 +45466,7 @@ static void nm_v2_commit_packed_planes(NMV2CommandBuffer *cb) {
 }
 
 static void nm_v2_refresh_ycbcr_rgb_texture(NMV2Texture *tex, NMV2CommandBuffer *callerCb) {
+    NMV2StageTimer yuvTimer{nmYuvUs};
     if (!tex || !tex->_ycbcrSourceTex || !tex->_ycbcrRgbEntry || !tex->_iosurface) return;
     NMV2YcbcrRgbEntry *entry = (NMV2YcbcrRgbEntry *)tex->_ycbcrRgbEntry;
     const uint64_t cbSeq = callerCb ? callerCb->_cbSeqId : 0ULL;
@@ -45502,6 +45553,7 @@ static void nm_v2_refresh_ycbcr_rgb_texture(NMV2Texture *tex, NMV2CommandBuffer 
             nm_v2_trace_ycbcr_use(tex, entry, seedNow, hashNow, cbSeq, "submission failed");
             return;
         }
+        nmYuvCount.fetch_add(1, std::memory_order_relaxed);
         nm_v2_trace_ycbcr_use(tex, entry, seedNow, hashNow, cbSeq, "converted");
         entry->_lastSeed.store(seedNow, std::memory_order_relaxed);
         entry->_lastSampleHash.store(hashNow, std::memory_order_relaxed);
@@ -55733,6 +55785,12 @@ static Class nm_v2_metal_device_class(void) {
 // Shared texture handles resolve their device from the registry ID stored on the IOSurface among the devices
 // Metal enumerates. The host test device is not one of them; a test points it at the registry ID of one that is.
 extern "C" bool nm_v2_host_test_xr_upload(void) {
+    uint32_t px[1024];
+    uint16_t scalar[4096], vector[4096];
+    for (uint32_t i = 0; i < 1024; ++i) px[i] = (i << 20) | ((1023 - i) << 10) | (i ^ 255u);
+    nm_v2_xr10_unpack_row(scalar, (const uint8_t *)px, 1024, MTLPixelFormatBGR10_XR);
+    nm_v2_xr10_unpack_block(vector, (const uint8_t *)px, 1024, MTLPixelFormatBGR10_XR);
+    if (memcmp(scalar, vector, sizeof(scalar))) return false;
     for (uint16_t fmt : {552, 553, 554, 555}) {
         for (size_t w : {1, 255, 256, 257, 511, 512, 513, 1220}) {
             const size_t bpr = w * nm_v2_xr10_bytes_per_pixel(fmt);
