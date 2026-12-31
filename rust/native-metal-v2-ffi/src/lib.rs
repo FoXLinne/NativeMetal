@@ -15096,6 +15096,9 @@ pub extern "C" fn nm_v2_map_mtl_pixel_format(mtl_fmt: u64) -> u16 {
         323 => PixelFormat::Rgba32Uint as u16,          // MTLPixelFormatRGB32Uint
         324 => PixelFormat::Rgba32Sint as u16,          // MTLPixelFormatRGB32Sint
         325 => PixelFormat::Rgba32Float as u16,         // MTLPixelFormatRGB32Float
+        // WebKit uses the 32-bit color plane of b3a8 separately from its alpha plane.
+        // 552..555 still require the frontend's XR10 transfer conversion.
+        550 => PixelFormat::Bgr10A2Unorm as u16,
         _ => PixelFormat::None as u16,
     }
 }
@@ -16867,6 +16870,9 @@ mod tests {
 
     #[test]
     fn bgr10a2_unorm_texture_alloc_and_format_map() {
+        let b3a8_color = nm_v2_map_mtl_pixel_format(550);
+        assert_eq!(b3a8_color, PixelFormat::Bgr10A2Unorm as u16);
+        assert_eq!(nm_v2_bytes_per_pixel(b3a8_color), 4);
         assert_eq!(nm_v2_map_mtl_pixel_format(94), PixelFormat::Bgr10A2Unorm as u16);
         let mut dev: *mut NmV2Device = core::ptr::null_mut();
         assert_eq!(nm_v2_device_create(0, &mut dev), NM_V2_OK);
