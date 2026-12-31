@@ -14914,6 +14914,7 @@ struct NMV2PackedPlaneUse {
                                    waitCode:(int32_t)wrc
                                fenceRetired:(BOOL)fenceRetired
                                 deviceState:(NMV2DeviceState *)capturedState;
+- (BOOL)_waitForKernelSubmission;
 @end
 
 static BOOL nm_v2_cb_data_arena_slice_fast(
@@ -32291,6 +32292,10 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
     } else {
         [self commit];
     }
+    return [self _waitForKernelSubmission];
+}
+
+- (BOOL)_waitForKernelSubmission {
     // MTLCommandBufferSPI commitAndWaitUntilSubmitted guarantees kernel submission (`_submitDone`),
     // NOT completion of async `addScheduledHandler:` callbacks on `_callbackQueue`. Fast-path returns
     // immediately on inline submit without locking `_waitCond` or sleeping in `__psynch_cvwait`.
@@ -45012,16 +45017,34 @@ static_assert(sizeof(NMV2YcbcrCscParams) == 64, "NMV2YcbcrCscParams must be 64 b
 static inline uint64_t nm_v2_ycbcr_sample_hash(NMV2Texture *tex) {
     if (!tex) return 0ULL;
     NMV2Texture *src = tex->_ycbcrSourceTex;
-    if (!src || !src->_iosurfaceRoot) return 0ULL;
-    const uint64_t pageBase = src->_iosurfaceRoot->_pageAlignedBase;
-    const uint64_t pinBytes = src->_iosurfaceRoot->_totalPinBytes;
-    const uint64_t p0Off = (uint64_t)src->_bufferOffset;
-    const uint64_t bpr = (uint64_t)src->_bytesPerRow;
+    if (!src) return 0ULL;
     NMV2YcbcrRgbEntry *entry = (NMV2YcbcrRgbEntry *)tex->_ycbcrRgbEntry;
-    if (!pageBase || !bpr || !entry || !entry->_width || !entry->_height) return 0ULL;
-    // Camera frames can keep a flat (clipped) area under every sampled word, so packed surfaces are converted once
-    // for each command buffer that reads them.
-    if (entry->_packedFormat) return 0ULL;
+    if (!entry || !entry->_width || !entry->_height) return 0ULL;
+    uint64_t pageBase, pinBytes, p0Off, bpr;
+    if (entry->_packedFormat || !src->_iosurfaceRoot) {
+        // Full-range 8-bit images can be backed by a padded shadow. Sample the
+        // original IOSurface, not the last upload. Keep per-frame conversion for
+        // packed camera formats, unseeded buffers and unknown plane layouts.
+        IOSurfaceRef surface = tex->_iosurface;
+        if (!surface || IOSurfaceGetPlaneCount(surface) < 2u || !IOSurfaceGetSeed(surface)) return 0ULL;
+        const OSType code = IOSurfaceGetPixelFormat(surface);
+        if (code != 0x34323066u && code != 0x34343466u) return 0ULL; // 420f, 444f
+        pageBase = (uintptr_t)IOSurfaceGetBaseAddress(surface);
+        const uintptr_t plane = (uintptr_t)IOSurfaceGetBaseAddressOfPlane(surface, 0);
+        pinBytes = IOSurfaceGetAllocSize(surface);
+        bpr = IOSurfaceGetBytesPerRowOfPlane(surface, 0);
+        if (!pageBase || plane < pageBase || !bpr || entry->_width > bpr ||
+            entry->_height > IOSurfaceGetHeightOfPlane(surface, 0)) return 0ULL;
+        p0Off = plane - pageBase;
+        if (p0Off >= pinBytes || entry->_width > pinBytes - p0Off ||
+            entry->_height - 1u > (pinBytes - p0Off - entry->_width) / bpr) return 0ULL;
+    } else {
+        pageBase = src->_iosurfaceRoot->_pageAlignedBase;
+        pinBytes = src->_iosurfaceRoot->_totalPinBytes;
+        p0Off = (uint64_t)src->_bufferOffset;
+        bpr = (uint64_t)src->_bytesPerRow;
+    }
+    if (!pageBase || !bpr) return 0ULL;
     const uint64_t rowBytes = (uint64_t)entry->_width * ((entry->_ycbcrFmt == NM_FMT_YCBCR_P010) ? 2ULL : 1ULL);
     const uint64_t effRow = (rowBytes <= bpr) ? rowBytes : bpr;
     if (effRow < 16ULL) return 0ULL;
@@ -45434,11 +45457,15 @@ static void nm_v2_refresh_ycbcr_rgb_texture(NMV2Texture *tex, NMV2CommandBuffer 
                 threadsPerThreadgroup:MTLSizeMake(tgW, tgH, 1u)];
             [enc endEncoding];
         }
-        // Submit synchronously to the kernel FIFO ring on the calling thread (ZERO GPU wait!)
-        // so the compute convert is guaranteed ahead of the caller's render pass in hardware order.
+        // Shadow uploads can force a worker submission even with preferInline.
+        // Publish this conversion only once the consumer can follow it on the ring.
         [(NMV2CommandQueue *)q _commitBuffer:cb preferInline:YES];
-        nm_v2_trace_ycbcr_use(tex, entry, seedNow, hashNow, cbSeq,
-                              cb->_submitDoneAtomic.load(std::memory_order_acquire) ? "converted" : "converted, not submitted yet");
+        if (![cb _waitForKernelSubmission]) {
+            entry->_forceRefresh.store(true, std::memory_order_release);
+            nm_v2_trace_ycbcr_use(tex, entry, seedNow, hashNow, cbSeq, "submission failed");
+            return;
+        }
+        nm_v2_trace_ycbcr_use(tex, entry, seedNow, hashNow, cbSeq, "converted");
         entry->_lastSeed.store(seedNow, std::memory_order_relaxed);
         entry->_lastSampleHash.store(hashNow, std::memory_order_relaxed);
         entry->_lastMatrixKey.store(matKey, std::memory_order_relaxed);
