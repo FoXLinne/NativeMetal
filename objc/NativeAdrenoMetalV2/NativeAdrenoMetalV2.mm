@@ -5031,7 +5031,7 @@ struct NMV2YCbCrCscPipeline {
     std::atomic<bool> _mallocReliefPending;
     id<MTLCommandQueue> _internalUploadQueue; // cached internal upload queue for tiled replaceRegion:
     // v546: GPU YCbCr->RGB converter for Apple single-plane YCbCr formats (500..505).
-    NMV2Lock _ycbcrLock;
+    NMV2Lock _ycbcrLock; // Cache and PSO publication only. Never wait for a submission here.
     id<MTLComputePipelineState> _ycbcrToRgbPso;
     BOOL _ycbcrPsoFailed;
     NSMutableArray *_ycbcrRgbCache; // bounded LRU of NMV2YcbcrRgbEntry (cap 16)
@@ -45135,6 +45135,7 @@ static_assert(sizeof(NMV2YcbcrCscParams) == 64, "NMV2YcbcrCscParams must be 64 b
 
 @interface NMV2YcbcrRgbEntry : NSObject {
 @public
+    NMV2Lock _conversionLock; // Serializes writes and publication for this RGB destination.
     uint32_t _surfId;
     uint32_t _width;
     uint32_t _height;
@@ -45584,7 +45585,9 @@ static void nm_v2_refresh_ycbcr_rgb_texture(NMV2Texture *tex, NMV2CommandBuffer 
         [callerQueue _waitForPendingSubmissions];
     }
 
-    NMV2_LOCK_RAW(st->_ycbcrLock) {
+    // An upload may need a worker to prepare shadow storage before it can
+    // enter the kernel FIFO. Keep other surfaces and PSO lookups independent.
+    NMV2_LOCK_RAW(entry->_conversionLock) {
         const uint32_t seedNow = IOSurfaceGetSeed(tex->_iosurface);
         const uint64_t hashNow = nm_v2_ycbcr_sample_hash(tex);
         const bool forcedNow = entry->_forceRefresh.load(std::memory_order_acquire);
@@ -45690,12 +45693,17 @@ static NMV2Texture *nm_v2_wrap_ycbcr_rgb_texture(id<MTLDevice> devObj,
         entry->_forceRefresh.store(true, std::memory_order_relaxed);
         entry->_hasConverted.store(false, std::memory_order_relaxed);
         if (surfId != 0u) {
+            // Destroying a texture can retire resources. Drop the last LRU
+            // reference after releasing the cache lock, even under ARC.
+            __attribute__((objc_precise_lifetime)) NMV2YcbcrRgbEntry *evicted = nil;
             NMV2_LOCK_RAW(st->_ycbcrLock) {
                 if (!st->_ycbcrRgbCache) st->_ycbcrRgbCache = [[NSMutableArray alloc] init];
                 [st->_ycbcrRgbCache addObject:entry];
-                while (st->_ycbcrRgbCache.count > 16u) {
+                if (st->_ycbcrRgbCache.count > 16u) {
+                    evicted = st->_ycbcrRgbCache.firstObject;
                     [st->_ycbcrRgbCache removeObjectAtIndex:0];
                 }
+                (void)evicted;
             }
         }
     }
@@ -45737,8 +45745,11 @@ static NMV2Texture *nm_v2_wrap_ycbcr_rgb_texture(id<MTLDevice> devObj,
     if (!entry->_hasConverted.load(std::memory_order_acquire)) {
         nm_v2_refresh_ycbcr_rgb_texture(wrapped, nil);
     } else {
-        entry->_lastRefreshCbSeq.store(0ULL, std::memory_order_relaxed);
-        entry->_forceRefresh.store(true, std::memory_order_release);
+        // A concurrent conversion must not clear a newer invalidation.
+        NMV2_LOCK_RAW(entry->_conversionLock) {
+            entry->_lastRefreshCbSeq.store(0ULL, std::memory_order_relaxed);
+            entry->_forceRefresh.store(true, std::memory_order_release);
+        }
     }
     return wrapped;
 }
