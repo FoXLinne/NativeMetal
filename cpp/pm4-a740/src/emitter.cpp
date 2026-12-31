@@ -134,6 +134,12 @@ bool a740_3d_sysmem_1x_enabled() {
     return !disabled;
 }
 
+// A725 uses the A740 render-mode policy, including the iOS 1x default.
+// Cache coherence and register programming remain chip-specific.
+static constexpr bool uses_a740_pass_policy(uint32_t chip) {
+    return chip == NM_ADRENO740_CHIP_ID || chip == NM_ADRENO725_CHIP_ID;
+}
+
 bool a740_prefer_sysmem_1x_active(bool has_runtime_lrz) {
     const int ov = g_a740_prefer_sysmem_1x_override.load(std::memory_order_relaxed);
     if (ov >= 0) return ov != 0;
@@ -4673,12 +4679,11 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
                         // all-TILE6_3 multi-tile, heavy multi-tile 3D depth (>=16 draws), multi-tile
                         // HDR float, and A750 / NATIVE_METAL_PREFER_SYSMEM_1X=1 passes directly to SYSMEM.
                         const bool a740_prefer_sysmem_1x =
-                            (limits.chip_id == NM_ADRENO740_CHIP_ID) &&
+                            uses_a740_pass_policy(limits.chip_id) &&
                             a740_prefer_sysmem_1x_active(limits.lrz_tracker != nullptr);
                         // Passes that can run either way, with hardware binning, go by their measured times.
                         t_rp_tune.pending = -1;
-                        if (t_rp_tune.armed && (limits.chip_id == NM_ADRENO740_CHIP_ID ||
-                            limits.chip_id == NM_ADRENO725_CHIP_ID) && !preferGmem1x &&
+                        if (t_rp_tune.armed && uses_a740_pass_policy(limits.chip_id) && !preferGmem1x &&
                             (rp.sample_count ? rp.sample_count : 1u) == 1u && !raster_order_feedback &&
                             !facts.fb_mask && !facts.fb_barriers && facts.draws >= 5u &&
                             facts.draws <= vsc_max_draws_limit(limits.chip_id) && plan.total_tiles >= 2u &&
@@ -4901,7 +4906,7 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
                                     }
                                 }
                                 const bool a740_gmem_clear_ubwc =
-                                    (limits.chip_id == NM_ADRENO740_CHIP_ID) &&
+                                    uses_a740_pass_policy(limits.chip_id) &&
                                     a740_gmem_clear_ubwc_enabled() &&
                                     has_tiled_or_ubwc && !has_stored_linear_color &&
                                     any_clear && !any_load && !has_indirect_draw &&
@@ -5003,7 +5008,7 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
                                 // memoryless/transient color attachment run faster in SYSMEM + 3 MiB CCU
                                 // than replaying across 5..30+ GMEM tiles (closes R5 barrier-hoist gap).
                                 const bool a740_high_tile_color_early =
-                                    limits.chip_id == NM_ADRENO740_CHIP_ID &&
+                                    uses_a740_pass_policy(limits.chip_id) &&
                                     !has_scissor_cmd && (plan.total_tiles > 4u) &&
                                     (early_draw_count >= 1u) &&
                                     any_persistent_color && !has_transient_color &&
@@ -5016,19 +5021,13 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
                                     const char *e = getenv("NATIVE_METAL_DISABLE_ZERO_DRAW_SYSMEM");
                                     return e && e[0] != '\0' && e[0] != '0';
                                 }();
-                                // Small separable-filter passes replay the same fullscreen quad
-                                // per tile. They never reach the five-draw tuning threshold.
-                                const bool a725_filter = limits.chip_id == NM_ADRENO725_CHIP_ID &&
-                                    !has_scissor_cmd && !rp.has_depth_stencil && !any_load &&
-                                    rp.color_count == 1u && any_persistent_color && !has_transient_color &&
-                                    plan.total_tiles > 1u && early_draw_count >= 1u && early_draw_count <= 2u;
                                 const bool a740_zero_draw_linear_multi_tile =
-                                    (limits.chip_id == NM_ADRENO740_CHIP_ID || limits.chip_id == NM_ADRENO725_CHIP_ID) &&
+                                    uses_a740_pass_policy(limits.chip_id) &&
                                     !sDisableZeroDrawSysmem &&
                                     early_draw_count == 0u && plan.total_tiles > 1u &&
                                     has_stored_linear_color;
                                 const bool a740_3d_sysmem_1x =
-                                    (limits.chip_id == NM_ADRENO740_CHIP_ID) &&
+                                    uses_a740_pass_policy(limits.chip_id) &&
                                     a740_3d_sysmem_1x_enabled() &&
                                     (limits.lrz_tracker != nullptr) &&
                                     (plan.total_tiles <= 4u) &&
@@ -5050,7 +5049,7 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
                                            (all_persistent_tiled63 || multi_tile_heavy ||
                                             heavy_3d_transient_ds || a740_hdr_or_heavy_depth ||
                                             a740_high_tile_color_early ||
-                                            a740_zero_draw_linear_multi_tile || a725_filter ||
+                                            a740_zero_draw_linear_multi_tile ||
                                             a740_3d_sysmem_1x)) {
                                     if (a740_high_tile_color_early &&
                                         !(all_persistent_tiled63 || multi_tile_heavy ||
@@ -6162,7 +6161,7 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
                             atomic_update_max(g_fb_guard_max_draws, pass_draw_count);
                             atomic_update_max(g_fb_guard_max_barriers, fb_fetch_barrier_count);
                             bool fb_persistent_1x_ok = false;
-                            if (limits.chip_id == NM_ADRENO740_CHIP_ID &&
+                            if (uses_a740_pass_policy(limits.chip_id) &&
                                 a740_prefer_sysmem_1x_active(limits.lrz_tracker != nullptr) &&
                                 (rp.sample_count ? rp.sample_count : 1u) == 1u &&
                                 gmem_active_tiles > 1u) {
@@ -6395,7 +6394,7 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
                             return (e && e[0] != '\0') ? static_cast<uint32_t>(strtoul(e, nullptr, 10)) : 0u;
                         }();
                         bool post_a740_gmem_clear_ubwc = false;
-                        if (limits.chip_id == NM_ADRENO740_CHIP_ID &&
+                        if (uses_a740_pass_policy(limits.chip_id) &&
                             a740_gmem_clear_ubwc_enabled() &&
                             !preferGmem1x &&
                             (rp.sample_count ? rp.sample_count : 1u) == 1u &&
@@ -6493,7 +6492,7 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
                             all_persistent_tiled63_1x = any_att && ok && (gmem_active_tiles > 1u);
                             if (all_persistent_tiled63_1x &&
                                 ((vsc_eligible_base && vsc_gmem_tiled_1x_enabled() && pass_draw_count >= 4u) ||
-                                 (limits.chip_id == NM_ADRENO740_CHIP_ID && a740_vsc_promote_enabled() &&
+                                 (uses_a740_pass_policy(limits.chip_id) && a740_vsc_promote_enabled() &&
                                   vsc_eligible_base && !post_any_load &&
                                   pass_draw_count >= a740_vsc_promote_min_draws()) ||
                                  (limits.chip_id == NM_ADRENO750_CHIP_ID && post_any_clear && !post_any_load) ||
@@ -6564,7 +6563,7 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
                               (pass_draw_count >= a740_vsc_promote_min_draws())) ||
                              turnip_bandwidth_prefers_gmem(rp, pass_draw_count));
                         const bool a740_linear_mrt_ls_demote =
-                            !tuned_gmem && limits.chip_id == NM_ADRENO740_CHIP_ID &&
+                            !tuned_gmem && uses_a740_pass_policy(limits.chip_id) &&
                             a740_demote_linear_mrt_ls_enabled() &&
                             !preferGmem1x &&
                             (rp.sample_count ? rp.sample_count : 1u) == 1u &&
@@ -6575,7 +6574,7 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
                         const uint32_t post_color_tile_limit =
                             a740_prefer_sysmem_1x_active(limits.lrz_tracker != nullptr) ? 1u : 4u;
                         const bool a740_high_tile_color_demote =
-                            !tuned_gmem && limits.chip_id == NM_ADRENO740_CHIP_ID &&
+                            !tuned_gmem && uses_a740_pass_policy(limits.chip_id) &&
                             !post_a740_gmem_clear_ubwc &&
                             !a740_vsc_promote_ok &&
                             !preferGmem1x &&
@@ -7047,11 +7046,11 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
                                 st = writer.emit_a750_bv_wait_for_br(false);
                                 if (st != NM_EMIT_OK) return st;
                             }
-                            // On A740 a framebuffer read can depend on an earlier primitive
+                            // On A725/A740 a framebuffer read can depend on an earlier primitive
                             // in this draw even without a declared raster-order group.
                             // Leave ordinary geometry and single-primitive fetch passes alone.
                             const bool gmem_fb_order = raster_order_feedback ||
-                                (writer.chip_id() == NM_ADRENO740_CHIP_ID && merged.fb_overlap);
+                                (uses_a740_pass_policy(writer.chip_id()) && merged.fb_overlap);
                             st = emit_gmem_pass_preamble(writer, rp, plan, gmem_fb_order, gmem_ccu_active,
                                                          sep_stencil_ptr, cb_pass);
                             if (st != NM_EMIT_OK) return st;

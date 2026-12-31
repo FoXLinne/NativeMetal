@@ -13428,6 +13428,14 @@ static void test_r6_a740_high_tile_demote_and_pass_emit_stats() {
         return st;
     };
 
+    // Simulate the iOS default explicitly on the host. Small single-sample
+    // passes must follow the same policy even below the autotune draw threshold.
+    for (uint32_t chip : {NM_ADRENO725_CHIP_ID, NM_ADRENO740_CHIP_ID}) {
+        nm_pm4_a740_set_a740_prefer_sysmem_1x_override(1);
+        auto st = run_case(512u, 512u, 1u, NM_LAYOUT_UBWC_4, false, false, false, 3u, false, 0, 0, 0, 0, chip);
+        nm_pm4_a740_set_a740_prefer_sysmem_1x_override(-1);
+        assert(st.sysmem_emitted == 1u && st.gmem_emitted == 0u);
+    }
     // 1. A740 3048x2032 (>4 tiles) 1x UBWC 1-draw (no scissor) -> SYSMEM via a740_high_tile_color_early
     {
         auto st = run_case(3048u, 2032u, 1u, NM_LAYOUT_UBWC_4, false, false, false, 1u, false, 0, 0, 0, 0, NM_ADRENO740_CHIP_ID);
