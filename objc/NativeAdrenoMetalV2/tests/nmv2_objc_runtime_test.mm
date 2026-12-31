@@ -33,6 +33,12 @@
 #include "NativeMetalV2FFI.h"
 #undef nm_v2_map_mtl_pixel_format
 
+extern "C" bool nm_v2_host_test_xr_upload(void);
+static void test_xr_upload(void) {
+    assert(nm_v2_host_test_xr_upload());
+    printf("PASS: test_xr_upload\n");
+}
+
 static void test_format_table_parity(void) {
     for (uint64_t f = 0; f <= 1024; ++f) {
         const auto actual = nm_v2_inline_map_mtl_pixel_format(f);
@@ -8707,6 +8713,7 @@ int main() {
     @autoreleasepool {
         id<MTLDevice> dev = nm_v2_create_host_test_device();
         assert(dev != nil);
+        NMV2_RUN_TEST(test_xr_upload);
         NMV2_RUN_TEST(test_format_table_parity);
         NMV2_RUN_TEST(test_device_buffer_and_empty_command_buffer, dev);
         NMV2_RUN_TEST(test_base_limits_table, dev);

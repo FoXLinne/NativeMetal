@@ -4580,7 +4580,16 @@ static void nm_v2_xr10_upload_plane(uint8_t *dstFp16, size_t dstBpr, size_t logW
     if (rotMode == 0u) {
         for (size_t y = 0; y < logH; ++y) {
             uint8_t *dstRow = dstFp16 + y * dstBpr;
-            nm_v2_xr10_unpack_row((uint16_t *)dstRow, srcXr10 + y * srcBpr, logW, xr10Fmt);
+            // Stream IOSurface reads. Scalar LUT gathers directly from a write-combined
+            // mapping serialize each pixel on A725. Never touch the padding of the last row.
+            const size_t bpp = nm_v2_xr10_bytes_per_pixel(xr10Fmt);
+            alignas(64) uint8_t block[2048];
+            for (size_t x = 0; x < logW; ) {
+                const size_t n = std::min(logW - x, sizeof(block) / bpp);
+                memcpy(block, srcXr10 + y * srcBpr + x * bpp, n * bpp);
+                nm_v2_xr10_unpack_row((uint16_t *)dstRow + 4 * x, block, n, xr10Fmt);
+                x += n;
+            }
             if (dstBpr > dstRowBytes) {
                 memset(dstRow + dstRowBytes, 0, dstBpr - dstRowBytes);
             }
@@ -11202,6 +11211,7 @@ nmv2_ios_root_unlocked:
             // #510 P1 #4/#7/#8/#9/#12 + F2/F3: Hold whole-root CPU cache scope across BOTH
             // `prepare_cpu_read` AND IOSurface read -> shadow upload copy!
             BOOL hasLeasedAlias = NO;
+            const uint64_t prepStart = nm_v2_uptime_ns();
             NMV2DirectRootCpuScope upScope{};
             const int32_t prepRc = [self _beginDirectCpuCacheScopeForRanges:{r->_physRange}
                                                                 extraTokens:{}
@@ -11230,6 +11240,7 @@ nmv2_ios_root_unlocked:
             needsUpload = !r->_shadowHasValidData || (curSeed != r->_lastSyncedSeed) || hasDirectAlias ||
                 nm_v2_planar::isPackedPlane(r->_xr10MtlFormat);
             [_shadowCond unlock];
+            const uint64_t copyStart = nm_v2_uptime_ns();
             BOOL copyOk = YES;
             if (needsUpload) {
                 void *surfBase = IOSurfaceGetBaseAddress(r->_iosurface);
@@ -11265,6 +11276,7 @@ nmv2_ios_root_unlocked:
                     }
                 }
             }
+            const uint64_t copyEnd = nm_v2_uptime_ns();
             const IOReturn unlockRc = IOSurfaceUnlock(r->_iosurface, kIOSurfaceLockReadOnly, nullptr);
             [self _endDirectCpuCacheScope:upScope writeRanges:{} writeExtraTokens:{}];
             if (!copyOk || unlockRc != kIOReturnSuccess) {
@@ -11289,6 +11301,16 @@ nmv2_ios_root_unlocked:
                 r->_shadowHasValidData = YES;
                 [_shadowCond unlock];
                 _diagShadowUploadCount.fetch_add(1ULL, std::memory_order_relaxed);
+            }
+            const uint64_t prepEnd = nm_v2_uptime_ns();
+            if (prepEnd - prepStart >= 4000000ULL) {
+                static std::atomic<unsigned> slow{0};
+                const unsigned seq = slow.fetch_add(1u, std::memory_order_relaxed);
+                if (seq < 32 || !(seq & 127u))
+                    os_log(nm_v2_os_log(), "nmv2-shadow #%u fmt=%u fourcc=%x stride=%zu rows=%zu flags=%x upload=%d alias=%d prep_us=%llu copy_us=%llu finish_us=%llu",
+                           seq, (unsigned)r->_xr10MtlFormat, (unsigned)IOSurfaceGetPixelFormat(r->_iosurface),
+                           r->_origBpr, r->_planeHeight, (unsigned)e->_accessFlags, (int)needsUpload, (int)hasDirectAlias,
+                           (copyStart-prepStart)/1000ULL, (copyEnd-copyStart)/1000ULL, (prepEnd-copyEnd)/1000ULL);
             }
         }
         if ((e->_accessFlags & (kNMV2ShadowAccessDirectRead | kNMV2ShadowAccessDirectWrite)) != 0u &&
@@ -55710,6 +55732,23 @@ static Class nm_v2_metal_device_class(void) {
 #ifdef NM_V2_HOST_TEST
 // Shared texture handles resolve their device from the registry ID stored on the IOSurface among the devices
 // Metal enumerates. The host test device is not one of them; a test points it at the registry ID of one that is.
+extern "C" bool nm_v2_host_test_xr_upload(void) {
+    for (uint16_t fmt : {552, 553, 554, 555}) {
+        for (size_t w : {1, 255, 256, 257, 511, 512, 513, 1220}) {
+            const size_t bpr = w * nm_v2_xr10_bytes_per_pixel(fmt);
+            std::vector<uint8_t> src(bpr * 3);
+            for (size_t i = 0; i < src.size(); ++i) src[i] = (uint8_t)(i * 37 + i / 9);
+            const size_t pitch = w * 4 + 8;
+            std::vector<uint16_t> ref(pitch * 3), got(pitch * 3, 0xffff);
+            for (size_t y = 0; y < 3; ++y)
+                nm_v2_xr10_unpack_row(ref.data() + pitch*y, src.data() + bpr*y, w, fmt);
+            nm_v2_xr10_upload_plane((uint8_t *)got.data(), pitch * 2, w, 3, src.data(), bpr, w, 3, fmt, 0);
+            if (ref != got) return false;
+        }
+    }
+    return true;
+}
+
 extern "C" void nm_v2_host_test_set_registry_id(id<MTLDevice> device, uint64_t registryID) {
     NMV2DeviceState *state = nm_v2_state(device);
     if (state) state->_registryID = registryID;
