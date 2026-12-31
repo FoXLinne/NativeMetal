@@ -6930,6 +6930,47 @@ static void nm_v2_test_intervening_linear_write(void) {
     assert(cbMid.status == MTLCommandBufferStatusCompleted);
 }
 
+// The mock GPU does not rasterize, but XR writeback always publishes a new
+// seed and sets the top two bits on every packed pixel, including the last.
+static void test_xr_submit_publication(id<MTLDevice> dev) {
+    NSDictionary *props = @{
+        (__bridge NSString *)kIOSurfaceWidth: @256,
+        (__bridge NSString *)kIOSurfaceHeight: @256,
+        (__bridge NSString *)kIOSurfaceBytesPerElement: @4,
+        (__bridge NSString *)kIOSurfaceBytesPerRow: @1024,
+        (__bridge NSString *)kIOSurfacePixelFormat: @(0x77333072u),
+    };
+    IOSurfaceRef surface = IOSurfaceCreate((__bridge CFDictionaryRef)props);
+    assert(surface);
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGR10_XR
+                                                                                  width:256 height:256 mipmapped:NO];
+    td.storageMode = MTLStorageModeShared;
+    td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderWrite;
+    id<MTLTexture> tile = [dev newTextureWithDescriptor:td iosurface:surface plane:0];
+    assert(tile);
+    id<MTLCommandQueue> q = [dev newCommandQueue];
+    MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+    rp.colorAttachments[0].texture = tile;
+    rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+    rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+    id<MTLCommandBuffer> cb = [q commandBuffer];
+    id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
+    assert(enc);
+    [enc endEncoding];
+    const uint32_t seed = IOSurfaceGetSeed(surface);
+    SEL submit = sel_registerName("commitAndWaitUntilSubmitted");
+    assert(((BOOL (*)(id, SEL))objc_msgSend)(cb, submit));
+    assert(IOSurfaceGetSeed(surface) != seed);
+    assert(IOSurfaceLock(surface, kIOSurfaceLockReadOnly, nullptr) == kIOReturnSuccess);
+    const auto *pixels = (const uint32_t *)IOSurfaceGetBaseAddress(surface);
+    assert((pixels[256*256 - 1] >> 30) == 3);
+    IOSurfaceUnlock(surface, kIOSurfaceLockReadOnly, nullptr);
+    [cb waitUntilCompleted];
+    assert(cb.status == MTLCommandBufferStatusCompleted);
+    CFRelease(surface);
+    printf("PASS: XR tile published before submit waiter returns\n");
+}
+
 static void test_ubwc_companion_state_machine(id<MTLDevice> dev) {
     constexpr uint32_t kSubmitManifest = 8u;
     constexpr uint32_t kSubmitManifestFlex = 64u;
@@ -8714,6 +8755,7 @@ int main() {
         id<MTLDevice> dev = nm_v2_create_host_test_device();
         assert(dev != nil);
         NMV2_RUN_TEST(test_xr_upload);
+        NMV2_RUN_TEST(test_xr_submit_publication, dev);
         NMV2_RUN_TEST(test_format_table_parity);
         NMV2_RUN_TEST(test_device_buffer_and_empty_command_buffer, dev);
         NMV2_RUN_TEST(test_base_limits_table, dev);

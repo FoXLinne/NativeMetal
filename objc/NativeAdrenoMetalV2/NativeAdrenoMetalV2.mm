@@ -4655,6 +4655,33 @@ static void nm_v2_xr10_upload_plane(uint8_t *dstFp16, size_t dstBpr, size_t logW
     }
 }
 
+// A GPU-written linear XR tile can be mapped write-combined. Read the
+// interleaved FP16 data sequentially, without scalar LUT gathers from that mapping.
+static inline void nm_v2_xr10_pack_block(uint8_t *dst, const uint16_t *src, size_t n, uint16_t fmt) {
+#if defined(__aarch64__)
+    if (fmt == MTLPixelFormatBGR10_XR) {
+        auto encode = [](uint16x4_t bits) {
+            const float32x4_t x = vcvt_f32_f16(vreinterpret_f16_u16(bits));
+            // Match the scalar LUT for NaNs, infinities and half-way cases.
+            const float32x4_t finiteOrInf = vbslq_f32(vceqq_f32(x, x), x, vdupq_n_f32(0));
+            const float32x4_t scaled = vfmaq_n_f32(vdupq_n_f32(384), finiteOrInf, 510.0f);
+            return vminq_u32(vcvtq_u32_f32(vaddq_f32(scaled, vdupq_n_f32(0.5f))), vdupq_n_u32(1023));
+        };
+        while (n >= 4) {
+            const uint16x4x4_t rgba = vld4_u16(src);
+            const uint32x4_t rg = vorrq_u32(vshlq_n_u32(encode(rgba.val[0]), 20),
+                                             vshlq_n_u32(encode(rgba.val[1]), 10));
+            const uint32x4_t b = vorrq_u32(encode(rgba.val[2]), vdupq_n_u32(0xc0000000u));
+            vst1q_u8(dst, vreinterpretq_u8_u32(vorrq_u32(rg, b)));
+            src += 16;
+            dst += 16;
+            n -= 4;
+        }
+    }
+#endif
+    if (n) nm_v2_xr10_pack_row(dst, src, n, fmt);
+}
+
 static void nm_v2_xr10_writeback_plane(uint8_t *dstXr10, size_t dstBpr, size_t physW, size_t physH,
                                        const uint8_t *srcFp16, size_t srcBpr, size_t logW, size_t logH,
                                        uint16_t xr10Fmt, uint8_t rotMode) {
@@ -4668,7 +4695,7 @@ static void nm_v2_xr10_writeback_plane(uint8_t *dstXr10, size_t dstBpr, size_t p
     }
     if (rotMode == 0u) {
         for (size_t y = 0; y < logH; ++y) {
-            nm_v2_xr10_pack_row(dstXr10 + y * dstBpr, (const uint16_t *)(srcFp16 + y * srcBpr), logW, xr10Fmt);
+            nm_v2_xr10_pack_block(dstXr10 + y * dstBpr, (const uint16_t *)(srcFp16 + y * srcBpr), logW, xr10Fmt);
         }
     } else {
         const NMV2Xr10Luts &luts = nm_v2_xr10_luts();
@@ -31238,10 +31265,25 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
             needSchedDrainer = YES;
         }
     }
+    // The kernel fence covers the private FP16 render target, not the packed
+    // IOSurface handed to another process. A submit waiter may publish the
+    // tile immediately. Keep that handoff behind the existing writeback, with
+    // no extra fence wait. Never hold up a scheduled callback or event wait.
+    BOOL publishAfterWriteback = NO;
+    if (!needSchedDrainer && tailReservationsHeld && !hasAnyPresent && !_hasEventWaits &&
+        submittedFence && commitRc == NM_V2_OK) {
+        for (NMV2ShadowSyncEntry *e in mergedTailShadowSyncs) {
+            if ((e->_accessFlags & kNMV2ShadowAccessShadowWrite) && e->_root &&
+                e->_root->_xr10MtlFormat == MTLPixelFormatBGR10_XR) {
+                publishAfterWriteback = YES;
+                break;
+            }
+        }
+    }
     if (needSchedDrainer) {
         [self _markSubmitDoneWithQueue:cbQ];
         [self _runScheduledDrainerOnQueue:cbQ];
-    } else {
+    } else if (!publishAfterWriteback) {
         // Fast path (99.9% of WindowServer/CA frames): zero scheduledHandlers -> mark done inline!
         [self _markScheduledHandlersDoneWithQueue:cbQ];
     }
@@ -31394,6 +31436,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
             [st _finishCommittedShadowWrites:committedWrites
                       committedDirectWriteId:committedDirectWriteId];
         }
+        if (publishAfterWriteback) [self _markScheduledHandlersDoneWithQueue:cbQ];
         if (st && st->_completionQueue) {
             [st _dispatchCompletion:^{
                 [self _completeWithWaitCode:finalRc
@@ -55791,6 +55834,17 @@ extern "C" bool nm_v2_host_test_xr_upload(void) {
     nm_v2_xr10_unpack_row(scalar, (const uint8_t *)px, 1024, MTLPixelFormatBGR10_XR);
     nm_v2_xr10_unpack_block(vector, (const uint8_t *)px, 1024, MTLPixelFormatBGR10_XR);
     if (memcmp(scalar, vector, sizeof(scalar))) return false;
+    for (uint32_t base = 0; base < 65536; base += 1024) {
+        uint32_t ref[1024], got[1024];
+        for (uint32_t i = 0; i < 1024; ++i) {
+            scalar[4*i] = base + i;
+            scalar[4*i+1] = 65535 - (base + i);
+            scalar[4*i+2] = (base + i) ^ 0x35a5u;
+        }
+        nm_v2_xr10_pack_row((uint8_t *)ref, scalar, 1024, MTLPixelFormatBGR10_XR);
+        nm_v2_xr10_pack_block((uint8_t *)got, scalar, 1024, MTLPixelFormatBGR10_XR);
+        if (memcmp(ref, got, sizeof(ref))) return false;
+    }
     for (uint16_t fmt : {552, 553, 554, 555}) {
         for (size_t w : {1, 255, 256, 257, 511, 512, 513, 1220}) {
             const size_t bpr = w * nm_v2_xr10_bytes_per_pixel(fmt);
@@ -55802,6 +55856,12 @@ extern "C" bool nm_v2_host_test_xr_upload(void) {
                 nm_v2_xr10_unpack_row(ref.data() + pitch*y, src.data() + bpr*y, w, fmt);
             nm_v2_xr10_upload_plane((uint8_t *)got.data(), pitch * 2, w, 3, src.data(), bpr, w, 3, fmt, 0);
             if (ref != got) return false;
+            std::vector<uint8_t> encoded(bpr * 3), expected(bpr * 3);
+            for (size_t y = 0; y < 3; ++y)
+                nm_v2_xr10_pack_row(expected.data() + bpr*y, ref.data() + pitch*y, w, fmt);
+            nm_v2_xr10_writeback_plane(encoded.data(), bpr, w, 3, (const uint8_t *)got.data(),
+                                       pitch * 2, w, 3, fmt, 0);
+            if (expected != encoded) return false;
         }
     }
     return true;
