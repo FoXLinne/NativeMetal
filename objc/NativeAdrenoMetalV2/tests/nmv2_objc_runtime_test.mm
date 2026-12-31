@@ -29,7 +29,21 @@
 #include <dlfcn.h>
 #include <pthread.h>
 
+#define NM_V2_INLINE_FORMAT_HELPERS 1
 #include "NativeMetalV2FFI.h"
+#undef nm_v2_map_mtl_pixel_format
+
+static void test_format_table_parity(void) {
+    for (uint64_t f = 0; f <= 1024; ++f) {
+        const auto actual = nm_v2_inline_map_mtl_pixel_format(f);
+        const auto expected = nm_v2_map_mtl_pixel_format(f);
+        if (actual != expected) {
+            fprintf(stderr, "MTL format %llu: inline=%u rust=%u\n", f, actual, expected);
+            abort();
+        }
+    }
+    printf("PASS: test_format_table_parity\n");
+}
 extern "C" uint64_t nm_v2_test_shadow_image_hash(IOSurfaceRef, uint32_t, uint32_t, uint32_t);
 extern "C" void nm_v2_test_reset_dpu_ubwc_mode_cache(void);
 extern "C" void nm_v2_test_set_params_flags(NmV2Device *dev, uint32_t add_flags, uint32_t clear_flags);
@@ -8693,6 +8707,7 @@ int main() {
     @autoreleasepool {
         id<MTLDevice> dev = nm_v2_create_host_test_device();
         assert(dev != nil);
+        NMV2_RUN_TEST(test_format_table_parity);
         NMV2_RUN_TEST(test_device_buffer_and_empty_command_buffer, dev);
         NMV2_RUN_TEST(test_base_limits_table, dev);
         NMV2_RUN_TEST(test_framebuffer_read_capability_reported, dev);
