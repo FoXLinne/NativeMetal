@@ -8183,9 +8183,9 @@ void test_mesa_tu6_emit_flushes_barrier_and_gmem_epilogue_order() {
                            : (uche_cl < 0 && uche_fl >= 0 && uche_fl < wmw));
             assert(wmw > ccu_cc && wmw > ccu_cd && wmw > res_cl);
             assert(wfi1 == wmw + 1);
-            // A725 and A750 intentionally split CACHE_CLEAN and CACHE_INVALIDATE7 across two WFIs
+            // A750 intentionally splits CACHE_CLEAN and CACHE_INVALIDATE7 across two WFIs
             // (cleans -> WMW -> WFI#1 -> invalidates -> WFI#2) to avoid the PC_DCALL/HLSQ hang.
-            if (fast_sync && chip_id == NM_ADRENO740_CHIP_ID) {
+            if (fast_sync && !is_a750) {
                 assert(ccu_ic > ccu_cc && ccu_ic < wmw);
                 assert(ccu_id > ccu_cd && ccu_id < wmw);
                 assert(uche_inv > res_cl && uche_inv < wmw);
@@ -8211,7 +8211,7 @@ void test_mesa_tu6_emit_flushes_barrier_and_gmem_epilogue_order() {
             const int uche_inv = find_event(ops, static_cast<uint32_t>(CACHE_INVALIDATE7));
             const int wfi2 = find_op(ops, CP_WAIT_FOR_IDLE, wfi1 + 1);
             assert(wmw > 0 && wfi1 == wmw + 1);
-            if (fast_sync && chip_id == NM_ADRENO740_CHIP_ID) {
+            if (fast_sync && !is_a750) {
                 assert(uche_inv >= 0 && uche_inv < wmw && wfi2 < 0);
             } else {
                 const int wfi3 = find_op(ops, CP_WAIT_FOR_IDLE, wfi2 + 1);
